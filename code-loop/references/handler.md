@@ -40,7 +40,7 @@ python scripts/control_plane.py claim --loop handler [--item issue:<NUMBER>]
 3. **架构与文档检查**：若涉及公共接口或模块结构变动，同步更新文档。
 
 ### §4 门禁验证（Verify）
-调用控制面运行全量项目验证考题：
+先提交本轮的最终改动到本地，不推送。调用控制面针对该提交运行全量项目验证考题：
 ```bash
 python scripts/control_plane.py verify --execution <EXECUTION_ID> --token <TOKEN>
 ```
@@ -55,14 +55,8 @@ python scripts/control_plane.py verify --execution <EXECUTION_ID> --token <TOKEN
 - 若当前基线也复现，或验证环境本身故障，不编辑 PR 分支。保留可复现命令、失败摘要和 head/base SHA，在报告及 PR 评论中说明归属；基线问题进入独立基线/门禁处理，环境问题等待门禁恢复。
 - 证据不能区分归属时，报告 `BLOCKED` 并在 PR 留下具体证据和所需下一步，不猜测修复归属。
 
-### §5 推送分支与创建 PR
-1. 将提交推送到远端仓库：
-   ```bash
-   git push -u origin fix/<username>/issue-<NUMBER>
-   ```
-2. 创建 GitHub PR（使用 `gh pr create` 或 API）：
-   - PR 标题明确包含 Issue 编号：`fix(core): resolve xyz (#<NUMBER>)`。
-   - PR 正文包含关键字：`Fixes #<NUMBER>`，确保合并后 Issue 自动闭环。
+### §5 准备 PR（只读）
+准备 PR 标题与正文。新建 PR 的正文须含关联 Issue 的 Closes 引用；未满足关闭条件的工作不要走关闭式交付。修复已有 PR 时保留原有标题、正文及关闭语义，除非本任务有明确理由更新。不要先用 `git push`、`gh pr create/edit` 或 API 修改 GitHub；这些写入由 §7 的 CP `publish` 统一完成。
 
 ### §6 维护台账与反坍缩校验（Ledger Update）
 维护项目内部的 `.agents/loops/state/handler-issues.md`：
@@ -72,6 +66,12 @@ python scripts/control_plane.py verify --execution <EXECUTION_ID> --token <TOKEN
 
 ### §7 报告与发布（Report & Publish）
 普通 PR 交付及阻塞结果可由 Handler 用真实 worker 身份在报告的 `reviewer` 字段自报；这只是执行结果，不是独立 PR 审查或合并批准。PR 发布仍须当前 head 和工作项版本的有效报告与通过的验证。关闭 Issue 仍须独立判断；Reviewer 轮的独立审查要求不变。
+- 成功交付使用 `decision: "APPROVE"`、真实 worker 身份 `reviewer`、`summary`，以及：
+  - 新 Issue 实现：`action: "create_pr"`，`payload` 恰为 `title, body, head, base`。
+  - 修复已有 PR：`action: "edit_pr"`，`payload` 恰为 `number, title, body`。CP 将验证过的提交以普通非强制推送发送到原 PR 分支，即使本地使用的是临时分支。
+- 如台账或其他跟踪文件在 verify 后有新的本地提交，先用最终 HEAD 再 verify，再 report。
+- CP 在准备发布前核对领取时的远端输入，随后才推送验证通过的本地 HEAD。提前手动推送会触发 `STALE_INPUT`，与外部更新一样被拒绝。不要绕过检查或直接补写作为成功回执。
+
 ```bash
 python scripts/control_plane.py report --execution <EXECUTION_ID> --token <TOKEN> --file report.json
 python scripts/control_plane.py publish --execution <EXECUTION_ID> --token <TOKEN>
