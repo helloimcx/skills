@@ -53,6 +53,8 @@ class GitHubAdapterTests(unittest.TestCase):
                 outer.queries.append(url.query)
                 outer.received_headers.append(self.headers)
                 response = outer.routes.get((self.command, path, page), [])
+                if isinstance(response, tuple) and response[0] == 'sequence':
+                    response = response[1].pop(0)
                 if response == 'disconnect':
                     self.close_connection = True
                     return
@@ -82,6 +84,19 @@ class GitHubAdapterTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
+
+    def test_transient_read_is_retried_but_write_and_404_are_not(self):
+        self.routes[('GET', '/issues', 0)] = ('sequence', ['disconnect', 'error', []])
+        self.routes[('POST', '/issues', 0)] = 'error'
+        self.routes[('GET', '/missing', 0)] = 'missing'
+        self.assertEqual([], self.client._request('/issues'))
+        with self.assertRaises(GitHubError):
+            self.client._request('/issues', method='POST', body={'title': 'no retry'})
+        with self.assertRaises(GitHubError):
+            self.client._request('/missing')
+        self.assertEqual([('GET','/issues'), ('GET','/issues'), ('GET','/issues'),
+                          ('POST','/issues'), ('GET','/missing')],
+                         [(method,path) for method,path,*_ in self.calls])
 
     def test_headers_sent(self):
         self.routes[('GET', '/issues', 1)] = []

@@ -123,6 +123,15 @@ python scripts/control_plane.py disable
 仅在服务端明确不支持新入口时降级到旧入口，旧入口不重试不确定的写操作。
 清洁出站状态的过期执行由现有租约规则回收；有未决发布回执的执行不自动重领。
 
+**远程显式同步**：`sync` 先启动或加入该项目的后台同步，默认轮询最多 120 秒，
+只有已提交完整快照才返回成功。预算耗尽时退出码为 2，回传 `SYNC_PENDING` 和
+`job_id`，后台继续；用 `sync-status --job <ID>` 查询同一轮。用
+`sync --wait-seconds 0` 可立即拿到状态和任务 ID。任务状态为 `RUNNING`、
+`SUCCEEDED` 或 `FAILED`；任务不是跨重启的持久记录，重启后以项目同步台账为准。
+权限仍由本机注册和项目授权决定。GitHub GET 遇瞬时网络错误或部分服务端错误
+最多重试两次；写请求、认证错误、404 和明确限速均不自动重试。
+
+
 
 普通 report 继续使用单个 `action` / `payload`。Discover 批量建单时改用
 `actions: [{"action":"create_issue","payload":{"title":"…","body":"…"}}]`，

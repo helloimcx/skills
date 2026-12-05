@@ -14,6 +14,7 @@ import re
 import shutil
 import ssl
 import subprocess
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
@@ -104,6 +105,27 @@ class GitHub:
         context = ssl.create_default_context(cafile=config.get('ca_file'))
         self.opener = build_opener(_NoRedirect(), HTTPSHandler(context=context))
 
+    def _read_or_write(self, request, max_bytes=None):
+        """Retry only replay-safe reads on transient I/O or server errors."""
+        delays = (0.25, 0.75) if request.get_method() == 'GET' else ()
+        for attempt in range(len(delays) + 1):
+            try:
+                with self.opener.open(request, timeout=self.timeout) as response:
+                    return response.read() if max_bytes is None else response.read(max_bytes)
+            except HTTPError as exc:
+                if attempt >= len(delays) or exc.code not in (408, 500, 502, 503, 504):
+                    raise
+                # Do not ignore an explicit rate-limit/backoff instruction.
+                if exc.headers is not None and exc.headers.get('Retry-After'):
+                    raise
+                exc.close()
+            except (OSError, http.client.HTTPException) as exc:
+                reason = exc.reason if isinstance(exc, URLError) else exc
+                if (attempt >= len(delays) or not isinstance(reason, (OSError, http.client.HTTPException))
+                        or isinstance(reason, (ssl.SSLCertVerificationError, ssl.CertificateError))):
+                    raise
+            time.sleep(delays[attempt])
+
     def _request(self, path, method='GET', body=None, query=None, accept='application/vnd.github+json'):
         url = self.root + path
         if query:
@@ -120,12 +142,10 @@ class GitHub:
             headers['Content-Type'] = 'application/json'
             data = json.dumps(body).encode('utf-8')
         try:
-            with self.opener.open(Request(url, data=data, headers=headers, method=method),
-                                  timeout=self.timeout) as response:
-                raw_bytes = response.read()
-                if not raw_bytes:
-                    return {}
-                return json.loads(raw_bytes.decode('utf-8'))
+            raw_bytes = self._read_or_write(Request(url, data=data, headers=headers, method=method))
+            if not raw_bytes:
+                return {}
+            return json.loads(raw_bytes.decode('utf-8'))
         except (URLError, OSError, ValueError, http.client.HTTPException) as exc:
             # Do not expose tokens or server bodies. Never automatically retry writes.
             raise GitHubError('%s %s failed (%s)' % (method, path, type(exc).__name__)) from None
@@ -194,15 +214,13 @@ class GitHub:
             headers['Authorization'] = 'Bearer ' + self.token
 
         try:
-            with self.opener.open(Request(url_contents, headers=headers), timeout=self.timeout) as response:
-                body_bytes = response.read(EXAM_MAX_BYTES + 1)
+            body_bytes = self._read_or_write(Request(url_contents, headers=headers), EXAM_MAX_BYTES + 1)
         except HTTPError as exc:
             if exc.code == 404:
                 # Also try /raw/ in case local test fixtures route through /raw/
                 url_raw = self.root + '/raw/' + quote(path, safe='/') + '?' + urlencode({'ref': ref})
                 try:
-                    with self.opener.open(Request(url_raw, headers=headers), timeout=self.timeout) as raw_resp:
-                        body_bytes = raw_resp.read(EXAM_MAX_BYTES + 1)
+                    body_bytes = self._read_or_write(Request(url_raw, headers=headers), EXAM_MAX_BYTES + 1)
                 except HTTPError as raw_exc:
                     if raw_exc.code == 404:
                         return None

@@ -6,6 +6,7 @@ order: bearer token → machine liveness → (writes only) enabled + grant.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import Future
 import json
 import re
@@ -14,18 +15,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import threading
 import time
+from uuid import uuid4
 
 from .. import agent_runners
 from . import ws as ws_proto
 from .capabilities import CapabilityProjection, spawn_options
+from .github import GitHubError
 from .protocol import (PROTOCOL_HEADER, PROTOCOL_VERSION, MAX_BODY,
                        ProtocolError, dumps, envelope_fail, envelope_ok)
 from .registry import Registry, RegistryError
 from .runtime import load_server_config
 from .service import Service
 
-READ_VERBS = {'sync', 'status', 'list', 'executions'}
-WRITES = {'claim', 'claim/replayable', 'bind', 'verify', 'report', 'abandon', 'publish/begin', 'publish/commit',
+READ_VERBS = {'sync', 'sync/status', 'status', 'list', 'executions'}
+WRITES = {'sync/start', 'claim', 'claim/replayable', 'bind', 'verify', 'report', 'abandon', 'publish/begin', 'publish/commit',
           'command_ack', 'command_progress'}
 LOOPS = ('discover', 'handler', 'reviewer')
 
@@ -36,6 +39,24 @@ WS_PING_SECONDS = 30
 
 
 
+class RefreshJob(Future):
+    def __init__(self):
+        super().__init__()
+        self.id = uuid4().hex
+
+    def status(self):
+        base = {'job_id': self.id}
+        if not self.done():
+            return dict(base, state='RUNNING')
+        error = self.exception()
+        if error is not None:
+            # The GitHub adapter deliberately strips response bodies and auth.
+            # Other failures are logged by the coordinator and not exposed here.
+            detail = str(error)[:200] if isinstance(error, GitHubError) else type(error).__name__
+            return dict(base, state='FAILED', error=detail)
+        return dict(base, state='SUCCEEDED', result=self.result())
+
+
 class ClaimRefresh:
     """One sync per hosted project; claim paths only enqueue it."""
     def __init__(self, sync):
@@ -43,6 +64,7 @@ class ClaimRefresh:
         self._lock = threading.Lock()
         self._pending = {}
         self._failures = {}
+        self._completed = OrderedDict()
 
     def request(self, key, explicit=False):
         with self._lock:
@@ -51,7 +73,7 @@ class ClaimRefresh:
             _, retry_at = self._failures.get(key, (0, 0))
             if not explicit and time.monotonic() < retry_at:
                 return None
-            result = self._pending[key] = Future()
+            result = self._pending[key] = RefreshJob()
             try:
                 threading.Thread(target=self._run, args=(key, result),
                                  name='cp-claim-refresh', daemon=True).start()
@@ -60,7 +82,16 @@ class ClaimRefresh:
                 raise
             return result
 
-    def _run(self, key, result):
+    def status(self, key, job_id):
+        with self._lock:
+            job = self._pending.get(key)
+            if job is None or job.id != job_id:
+                job = self._completed.get((key, job_id))
+        if job is None:
+            raise ProtocolError(404, 'SYNC_JOB_NOT_FOUND', 'unknown or expired sync job')
+        return job.status()
+
+    def _run(self, key, job):
         try:
             value = self._sync(key)
         except Exception as exc:
@@ -68,13 +99,19 @@ class ClaimRefresh:
                 failures, _ = self._failures.get(key, (0, 0))
                 failures = min(failures + 1, 5)
                 self._failures[key] = (failures, time.monotonic() + min(30, 2 ** failures))
-                self._pending.pop(key)
-            result.set_exception(exc)
+                self._finish(key, job)
+                job.set_exception(exc)
         else:
             with self._lock:
                 self._failures.pop(key, None)
-                self._pending.pop(key)
-            result.set_result(value)
+                self._finish(key, job)
+                job.set_result(value)
+
+    def _finish(self, key, job):
+        self._completed[key, job.id] = job
+        if len(self._completed) > 64:
+            self._completed.popitem(last=False)
+        self._pending.pop(key)
 
 
 class Coordinator:
@@ -708,7 +745,7 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch_project(self, key, verb, body, machine):
         registry = self.coordinator.registry()
         try:
-            if machine is not None and (verb in WRITES or verb == 'executions'):
+            if machine is not None and (verb in WRITES or verb in ('executions', 'sync/status')):
                 try:
                     registry.require_write_access(machine, key)
                 except RegistryError as exc:
@@ -716,6 +753,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise ProtocolError(status, str(exc), str(exc)) from None
             if verb == 'sync':
                 return self.coordinator.claim_refresh.request(key, explicit=True).result()
+            if verb == 'sync/start':
+                return self.coordinator.claim_refresh.request(key, explicit=True).status()
+            if verb == 'sync/status':
+                return self.coordinator.claim_refresh.status(key, body.get('job_id'))
             service = self.coordinator.service_for(key)
             try:
                 return _invoke(service, verb, body, machine)
@@ -859,7 +900,7 @@ class Handler(BaseHTTPRequestHandler):
         key, verb = match.group(1), match.group(2) or 'status'
         if verb not in READ_VERBS and verb not in WRITES:
             raise ProtocolError(404, 'NOT_FOUND', 'unknown verb: ' + verb)
-        if method != ('GET' if verb in ('status', 'list', 'executions') else 'POST'):
+        if method != ('GET' if verb in ('status', 'list', 'executions', 'sync/status') else 'POST'):
             raise ProtocolError(405, 'METHOD_NOT_ALLOWED', 'wrong method for ' + verb)
         body = self._body() if method == 'POST' else self._query()
         result = self._dispatch_project(key, verb, body, machine)
