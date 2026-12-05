@@ -11,6 +11,8 @@ checks with the same rules.
 from __future__ import annotations
 
 import json
+import time
+from uuid import uuid4
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -99,13 +101,39 @@ class WorkerService:
         body = {'loop': loop, 'worker': worker, 'item': item_id}
         if ttl is not None:
             body['ttl'] = ttl
-        result = self.client.call('POST', self.client.endpoint('claim'), body)
+        result = self._request_claim(body)
         if result.get('policy'):
             self._apply_policy(result['policy'])
             self._save_policy_cache(result['policy'])
         if result.get('policy'):
             self._freeze_policy(result.get('execution'), result['policy'])
         return result
+
+    def _request_claim(self, body):
+        # A distinct verb makes retries safe even in a mixed deployment:
+        # a legacy coordinator rejects the verb before it can claim anything.
+        payload = dict(body, request_id=uuid4().hex)
+        delays = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 8.0, 8.0, 8.0)
+        transport_retried = False
+        for attempt, delay in enumerate(delays):
+            if delay:
+                time.sleep(delay)
+            try:
+                return self.client.call('POST', self.client.endpoint('claim/replayable'), payload)
+            except ValueError as exc:
+                message = str(exc)
+                if attempt == 0 and message == 'CP_SERVER_REJECTED: 404 NOT_FOUND':
+                    # Only a definitive unsupported-route reply permits the
+                    # old, non-idempotent verb. It is attempted exactly once.
+                    return self.client.call('POST', self.client.endpoint('claim'), body)
+                if attempt == len(delays) - 1:
+                    raise
+                if message.startswith('SNAPSHOT_UNKNOWN_OR_STALE:'):
+                    continue
+                if transport_retried or not message.startswith((
+                        'CP_SERVER_UNREACHABLE:', 'CP_SERVER_INVALID_RESPONSE:')):
+                    raise
+                transport_retried = True
 
     def status(self):
         return self.client.call('GET', self.client.endpoint('status'))

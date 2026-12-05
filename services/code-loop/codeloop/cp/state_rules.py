@@ -428,7 +428,9 @@ RULES = [
 DOCUMENTED_CODES = {
     # 机器级与同步前置
     'MACHINE_NOT_ENABLED': '未启用机器对写动词一律拒绝（读 sync/list/status 不设限）',
-    'SNAPSHOT_UNKNOWN_OR_STALE': '无新鲜快照的 claim/report 无意义；report 内建自动 re-sync 自愈（#66）',
+    'SNAPSHOT_UNKNOWN_OR_STALE': '远端 claim 无新鲜快照时后台刷新且不分配租约；report 保留自动 re-sync（#66）',
+    'CLAIM_REQUEST_MISMATCH': '同一机器的领取请求 ID 不可变更角色、工作项或租约参数',
+    'CLAIM_REQUEST_CLOSED': '已接手、已上报、已过期或终态的执行不能通过原请求 ID 再领取',
     'PROJECT_KEY_REQUIRED': 'observer store 需要项目键（服务端初始化前置）',
     'INVALID_SNAPSHOT': '平台快照形状不完整 ⇒ sync 响亮失败，不覆盖旧快照',
     # 报告内容校验（依赖 result 内容而非格子状态）

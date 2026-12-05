@@ -112,6 +112,18 @@ python scripts/control_plane.py enable
 python scripts/control_plane.py disable
 ```
 
+**远程领取与恢复**：CP 快照过期或上次同步失败时，远程 `claim` 返回
+`SNAPSHOT_UNKNOWN_OR_STALE`，不分配租约，也不返回“空队列”。服务端按项目合并
+后台刷新请求，同步失败时退避；CLI 在当前轮有限重试。直接运行在控制面进程外的
+本地 CLI（非远程 Worker）仍保留同步刷新行为。
+
+新版 Worker 在一次逻辑领取中使用同一个请求 ID。服务端在同一 SQLite 事务写入
+领取回执和执行；响应丢失后，重试只能取回同机、同参、仍待接手的执行及原策略。
+已绑定、已上报、已过期或终态的执行不会通过同一个请求 ID 再被领取。新 Worker
+仅在服务端明确不支持新入口时降级到旧入口，旧入口不重试不确定的写操作。
+清洁出站状态的过期执行由现有租约规则回收；有未决发布回执的执行不自动重领。
+
+
 普通 report 继续使用单个 `action` / `payload`。Discover 批量建单时改用
 `actions: [{"action":"create_issue","payload":{"title":"…","body":"…"}}]`，
 不可同时传入两种格式；actions 必须非空，CP 按请求总大小与单项字段长度校验，逐条写入 outbox，只有全部收到回执后 execution 才成功。未设置 `max_parallel` 时不同资源的工作项不受数量上限限制；可设置正整数作为每种循环的并发上限。相同 Issue、PR、分支和显式重叠路径仍互斥。

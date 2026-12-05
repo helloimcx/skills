@@ -51,6 +51,30 @@ class Platform:
         return receipt
 
 
+class ClaimRefreshTests(unittest.TestCase):
+    def test_failed_refresh_backs_off_per_project_and_recovers(self):
+        from unittest.mock import patch
+        from codeloop.cp.server import ClaimRefresh
+
+        calls = []
+
+        def sync(key):
+            calls.append(key)
+            if calls == ['a__b']:
+                raise OSError('provider unavailable')
+            return {'items': 1}
+
+        refresh = ClaimRefresh(sync)
+        with patch('codeloop.cp.server.time.monotonic', return_value=100):
+            with self.assertRaises(OSError):
+                refresh.request('a__b').result(timeout=2)
+            self.assertIsNone(refresh.request('a__b'))
+            self.assertEqual(refresh.request('b__c').result(timeout=2), {'items': 1})
+        with patch('codeloop.cp.server.time.monotonic', return_value=130):
+            self.assertEqual(refresh.request('a__b').result(timeout=2), {'items': 1})
+        self.assertEqual(calls, ['a__b', 'b__c', 'a__b'])
+
+
 class ServerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -219,6 +243,79 @@ class ServerTests(unittest.TestCase):
                                    {'loop': 'discover', 'worker': 'w'}, token=other['token'])
         self.assertEqual(status, 403)
         self.assertEqual(env['code'], 'PROJECT_NOT_GRANTED')
+
+    def test_stale_claim_never_waits_on_provider_and_deduplicates_refresh(self):
+        entered, release = threading.Event(), threading.Event()
+        platform = self.platforms.setdefault('a__b', Platform())
+        original = platform.snapshot
+        calls = []
+
+        def slow_snapshot(known=None):
+            calls.append(1)
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError('test provider not released')
+            return original(known)
+        platform.snapshot = slow_snapshot
+        from codeloop.cp.client import Client
+        client = Client({'url': 'http://127.0.0.1:%d' % self.port,
+                         'project': 'a__b', 'timeout': 1}, token=self.token)
+        path = client.endpoint('claim')
+        try:
+            with self.assertRaisesRegex(ValueError, 'SNAPSHOT_UNKNOWN_OR_STALE'):
+                client.call('POST', path, {'loop': 'discover'})
+            self.assertTrue(entered.wait(2))
+            for _ in range(3):
+                with self.assertRaisesRegex(ValueError, 'SNAPSHOT_UNKNOWN_OR_STALE'):
+                    client.call('POST', path, {'loop': 'discover'})
+            self.assertEqual(calls, [1])
+        finally:
+            release.set()
+            if entered.is_set():
+                # Join the refresh before tearing down its temporary DB.
+                self.request('POST', '/api/projects/a__b/sync', {}, token=self.token)
+        execution = client.call('POST', path, {'loop': 'discover'})['execution']
+        self.assertIsNotNone(execution)
+
+    def test_parallel_claim_replays_the_same_execution(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from uuid import uuid4
+        self.platforms.setdefault('a__b', Platform()).data['issues'] = [self.issue()]
+        self.request('POST', '/api/projects/a__b/sync', {}, token=self.token)
+        path = '/api/projects/a__b/claim/replayable'
+        body = {'loop': 'discover', 'request_id': uuid4().hex}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes = list(pool.map(
+                lambda _: self.request('POST', path, body, token=self.token)[1], range(4)))
+        executions = [r['result']['execution'] for r in outcomes]
+        self.assertEqual(len({(e['id'], e['token']) for e in executions}), 1)
+        store = self.coordinator.service_for('a__b').store
+        try:
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM executions').fetchone()[0], 1)
+        finally:
+            store.db.close()
+        _, mismatch = self.request('POST', path, dict(body, loop='handler'), token=self.token)
+        self.assertIn('CLAIM_REQUEST_MISMATCH', mismatch['message'])
+
+    def test_expired_claim_request_cannot_lease_again(self):
+        from uuid import uuid4
+
+        self.request('POST', '/api/projects/a__b/sync', {}, token=self.token)
+        path = '/api/projects/a__b/claim/replayable'
+        body = {'loop': 'discover', 'request_id': uuid4().hex}
+        _, first = self.request('POST', path, body, token=self.token)
+        execution = first['result']['execution']
+        store = self.coordinator.service_for('a__b').store
+        try:
+            store.db.execute('UPDATE executions SET expires_at=0 WHERE id=?', (execution['id'],))
+        finally:
+            store.db.close()
+        _, replay = self.request('POST', path, body, token=self.token)
+        self.assertIn('CLAIM_REQUEST_CLOSED', replay['message'])
+        _, fresh = self.request('POST', path, dict(body, request_id=uuid4().hex),
+                                token=self.token)
+        self.assertNotEqual(execution['id'], fresh['result']['execution']['id'])
+        self.assertGreater(fresh['result']['execution']['token'], execution['token'])
 
     def test_claim_without_worker_is_the_bare_machine_name(self):
         """No suffix appends no label: a direct HTTP client that omits the
