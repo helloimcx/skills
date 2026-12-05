@@ -22,6 +22,7 @@ from .runtime import git, resolve_verification, run_checks, run_gate_commands, v
 # Policy keys the worker applies locally; everything else stays server-side.
 _APPLICABLE_POLICY = ('base', 'branch_prefixes', 'verification', 'verification_fast',
                       'required_checks', 'lease_seconds')
+_CLAIM_SYNC_WAIT_SECONDS = 300
 
 
 class SyncPending(ValueError):
@@ -130,7 +131,12 @@ class WorkerService:
         body = {'loop': loop, 'worker': worker, 'item': item_id}
         if ttl is not None:
             body['ttl'] = ttl
-        result = self._request_claim(body)
+        # Until the coordinator reports a committed snapshot, do not spend
+        # the logical claim or allocate a lease. Missing field = older server.
+        freshness = self.status().get('snapshot_fresh')
+        if freshness is False:
+            self.sync(wait_seconds=_CLAIM_SYNC_WAIT_SECONDS)
+        result = self._request_claim(body, freshness=freshness)
         if result.get('policy'):
             self._apply_policy(result['policy'])
             self._save_policy_cache(result['policy'])
@@ -138,12 +144,14 @@ class WorkerService:
             self._freeze_policy(result.get('execution'), result['policy'])
         return result
 
-    def _request_claim(self, body):
+    def _request_claim(self, body, freshness=None):
         # A distinct verb makes retries safe even in a mixed deployment:
         # a legacy coordinator rejects the verb before it can claim anything.
         payload = dict(body, request_id=uuid4().hex)
-        delays = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 8.0, 8.0, 8.0)
+        delays = ((0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 8.0, 8.0, 8.0)
+                  if freshness is None else (0.0, 0.5, 0.5))
         transport_retried = False
+        refreshed = freshness is False
         for attempt, delay in enumerate(delays):
             if delay:
                 time.sleep(delay)
@@ -158,6 +166,13 @@ class WorkerService:
                 if attempt == len(delays) - 1:
                     raise
                 if message.startswith('SNAPSHOT_UNKNOWN_OR_STALE:'):
+                    if freshness is not None:
+                        if refreshed:
+                            raise
+                        # A snapshot may expire between status and claim.
+                        # The server rejected before leasing; replay the same ID.
+                        self.sync(wait_seconds=_CLAIM_SYNC_WAIT_SECONDS)
+                        refreshed = True
                     continue
                 if transport_retried or not message.startswith((
                         'CP_SERVER_UNREACHABLE:', 'CP_SERVER_INVALID_RESPONSE:')):
