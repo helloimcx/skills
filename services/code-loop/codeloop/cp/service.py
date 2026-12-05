@@ -16,6 +16,7 @@ from .commands import CommandLedgerMixin
 from .gate import gate_key, linked_issues
 from .report_coverage import coverage_line, validate_coverage
 from .runtime import EXAM_PATH, default_worker, git, resolve_verification, run_checks, run_gate_commands, validate_worktree, version
+from .task_version import has_pull_request_source, task_version
 from .store import Store
 from . import baseline, exam, observer
 
@@ -144,22 +145,36 @@ class Service(CommandLedgerMixin):
     def _blocked_cooldowns(self):
         return blocked_mod.cooldown_keys(self.store)
 
+    def _compatible_task_version(self, key, candidate, payload, previous, policy):
+        """Keep an existing legacy version only if the old policy and all
+        semantic facts still match. This preserves active claims and receipts
+        across deployment without resetting the queue or rewriting the ledger."""
+        old = previous.get(key)
+        if not old or old == candidate or not has_pull_request_source(payload):
+            return candidate
+        row = self.store.db.execute(
+            'SELECT payload FROM work_items WHERE key=? AND version=?', (key, old)).fetchone()
+        if row is None:
+            return candidate
+        old_payload = json.loads(row['payload'])
+        if version(old_payload, policy) == old and task_version(old_payload, policy) == candidate:
+            return old
+        return candidate
+
     def _mint(self, key, kind, v, payload, resources, priority,
-              cooldowns, current):
-        """write 事务内派生一条 work item；冷却 key 按探针节拍派 probe 变体。"""
+              cooldowns, current, previous_versions, policy):
+        """write 事务内派生一条 work item；冷却 key 按探针节拍追加变体。"""
         cd = cooldowns.get(key)
-        if cd is None:
-            self.store.put_item(key, kind, v, payload, resources, priority)
-            current[key] = v
-            return
-        # 冷却 key：探针节拍到期才派生 probe 变体（评审 BLOCKER-1 解除路径）
-        if blocked_mod.probe_due(time.time(), cd.get('last_created_at'),
-                                 self.cfg.get('blocked_probe_seconds',
-                                              blocked_mod.DEFAULT_PROBE_SECONDS)):
-            probe = dict(payload, probe=True)
-            pv = version(probe, self.policy())
-            self.store.put_item(key, kind, pv, probe, resources, priority)
-            current[key] = pv
+        if cd is not None:
+            if not blocked_mod.probe_due(time.time(), cd.get('last_created_at'),
+                                         self.cfg.get('blocked_probe_seconds',
+                                                      blocked_mod.DEFAULT_PROBE_SECONDS)):
+                return
+            payload = dict(payload, probe=True)
+            v = task_version(payload, policy)
+        v = self._compatible_task_version(key, v, payload, previous_versions, policy)
+        self.store.put_item(key, kind, v, payload, resources, priority)
+        current[key] = v
 
     def _log_cooldown_flips(self, cooldowns):
         """翻转事件幂等留痕（评审 MINOR）：进入/解除才写，持续期不刷 events。"""
@@ -172,9 +187,10 @@ class Service(CommandLedgerMixin):
         issues = {i['number']: i for i in snapshot['issues']}
         prs = snapshot['prs']
         results = []
+        policy = self.policy()
         def add(key, kind, payload, resources, priority=0):
             payload = self.source(payload)
-            results.append((key, kind, version(payload, self.policy()), payload, resources, priority))
+            results.append((key, kind, task_version(payload, policy), payload, resources, priority))
         window = int(time.time() // self.cfg['discovery_window_seconds'])
         discover_payload = {'task': 'DISCOVERY', 'window': window, 'base_sha': snapshot['base_sha']}
         # The key stays absent when healthy: a constant extra field would rebuild
@@ -453,12 +469,14 @@ class Service(CommandLedgerMixin):
                     self.set_meta('gates', gates)
                 previous = self.meta('exam') or {}
                 current = {}
+                previous_versions = self.meta('current_versions', {})
+                policy = self.policy()
                 # blocked 历史与派生决策同事务同事实（issue #280）
                 cooldowns = self._blocked_cooldowns()
                 self._log_cooldown_flips(cooldowns)
                 for key, kind, v, payload, resources, priority in items:
                     self._mint(key, kind, v, payload, resources, priority,
-                               cooldowns, current)
+                               cooldowns, current, previous_versions, policy)
                 for event in repair_events:
                     self.store.event_with_sources(
                         'pr.handler_repair_needed', event['payload'],
