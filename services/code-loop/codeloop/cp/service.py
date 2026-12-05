@@ -591,48 +591,74 @@ class Service(CommandLedgerMixin):
                                if value.get('source_id')),
                 'events': len(events)}
 
-    def claim(self, loop, worker=None, item_id=None, ttl=None):
-        # No registry names this machine in the in-process personality, so an
-        # omitted (or blank) worker composes the whole <hostname>/<loop> label.
-        worker = (worker or '').strip() or default_worker(loop)
+    def _check_claim(self, loop):
         self.enabled()
         if loop not in ('discover', 'handler', 'reviewer'):
             raise ValueError('UNKNOWN_LOOP')
-        # A claim without fresh facts is meaningless: refresh a stale snapshot
-        # inline (same pattern as report's built-in re-sync) — and only then
-        # judge the selector, so an item the next sync would mint is not
-        # rejected as unknown.
-        if self.meta('sync_error') or time.time() - self.meta('synced_at', 0) > self.cfg['snapshot_ttl']:
-            self.sync()
+
+    def _prepare_claim(self):
+        self.store.collapse_idle(self.cfg.get('orphan_idle_seconds', 0))
+        self.store.sweep_expired()
+
+    def _check_claim_item(self, item_id):
         if item_id is not None:
             known = self.store.db.execute('SELECT 1 FROM work_items WHERE id=? OR key=?',
                                           (item_id, item_id)).fetchone()
             if known is None:
                 raise ValueError('ITEM_UNKNOWN: claim --item takes a full item id or key '
                                  '(see list); a wrong selector must never look like an empty queue')
-        # Reclaim expired executions before the queue check so a crashed round
-        # cannot wedge candidates behind its resources. Silent corpses (never
-        # a protocol call past claim) are collapsed first: their slot must not
-        # stay hostage to the full lease. A config without the key opts out.
-        self.store.collapse_idle(self.cfg.get('orphan_idle_seconds', 0))
-        self.store.sweep_expired()
+
+    def claim(self, loop, worker=None, item_id=None, ttl=None):
+        # In-process CLI still has no server-side background refresher.
+        worker = (worker or '').strip() or default_worker(loop)
+        self._check_claim(loop)
+        try:
+            self.fresh()
+        except ValueError:
+            self.sync()
+        self._check_claim_item(item_id)
+        self._prepare_claim()
         return self.store.claim(loop, worker,
                                 self.cfg['lease_seconds'] if ttl is None else ttl,
                                 self.cfg['max_parallel'], item_id)
 
-    def claim_raw(self, loop, worker=None, item_id=None, ttl=None):
-        """The claim envelope the server route composes (server.py): the
-        execution plus its item row and policy on success, and on a refusal
-        the holder snapshot (`blocked_by`) so a BLOCKED round reports who
-        until when instead of a bare null. The local carrier and the remote
-        WorkerService then speak one shape."""
-        execution = self.claim(loop, worker, item_id, ttl)
+    def remote_claim(self, loop, worker, item_id, ttl, request=None):
+        """Never fetch GitHub facts in the request thread."""
+        self._check_claim(loop)
+        previous = self.store.claim_replay(request) if request is not None else None
+        if previous is None:
+            self.fresh()
+            self._prepare_claim()
+
+            def check_snapshot():
+                # Recheck inside BEGIN IMMEDIATE: sync can update both facts
+                # and repo policy between the preflight and ledger write.
+                self.fresh()
+                self._check_claim_item(item_id)
+                cached = self.meta('exam')
+                self._repo_exam = exam.overlay(cached) if isinstance(cached, dict) else {}
+                return self.policy()
+
+            outcome = self.store.claim(loop, worker,
+                                       self.cfg['lease_seconds'] if ttl is None else ttl,
+                                       self.cfg['max_parallel'], item_id,
+                                       before_claim=check_snapshot, request=request)
+            execution, policy = outcome if outcome is not None else (None, self.policy())
+        else:
+            execution, policy = previous
+        return self._claim_result(execution, policy)
+
+    def _claim_result(self, execution, policy):
         if execution is None:
-            return {'execution': None, 'item': None,
-                    'policy': self.policy(), 'blocked_by': self.store.last_blocked}
+            return {'execution': None, 'item': None, 'policy': policy,
+                    'blocked_by': self.store.last_blocked}
         item = dict(self.store.db.execute('SELECT * FROM work_items WHERE id=?',
-                                          (execution['item_id'],)).fetchone())
-        return {'execution': execution, 'item': item, 'policy': self.policy()}
+                                         (execution['item_id'],)).fetchone())
+        return {'execution': execution, 'item': item, 'policy': policy}
+
+    def claim_raw(self, loop, worker=None, item_id=None, ttl=None):
+        """In-process response has the same shape as the remote protocol."""
+        return self._claim_result(self.claim(loop, worker, item_id, ttl), self.policy())
 
     def abandon(self, eid, token):
         """Holder-side abandonment (not a loop verb, not exposed to sessions):

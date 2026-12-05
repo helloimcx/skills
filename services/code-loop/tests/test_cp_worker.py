@@ -159,6 +159,44 @@ class WorkerTests(unittest.TestCase):
         return {'number': 1, 'state': 'open', 'title': '[Content] bug', 'body': 'evidence',
                 'labels': [], 'comments': []}
 
+    def test_claim_retries_after_http_response_is_lost(self):
+        from unittest.mock import patch
+
+        worker = self.worker()
+        worker.sync()
+        handler = self.httpd.RequestHandlerClass
+        send = handler._send
+        lost = []
+
+        def drop_first_claim(request, status, envelope):
+            if (request.path.endswith('/claim/replayable') and not lost
+                    and envelope.get('ok') and envelope['result'].get('execution')):
+                lost.append(envelope['result']['execution'])
+                request.close_connection = True
+                return
+            send(request, status, envelope)
+
+        with patch.object(handler, '_send', drop_first_claim):
+            execution = worker.claim('discover', 'response-loss')
+        self.assertEqual(len(lost), 1)
+        self.assertEqual((lost[0]['id'], lost[0]['token']),
+                         (execution['id'], execution['token']))
+        self.assertEqual([execution['id']],
+                         [row['id'] for row in worker.executions('discover')])
+
+    def test_real_cli_claim_recovers_a_cold_snapshot(self):
+        self.worker()  # Write a disposable worker config for this subprocess.
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'control_plane.py'
+        env = dict(os.environ, CODE_LOOP_HOME=str(self.root / 'worker-home'),
+                   CODE_LOOP_CP_TOKEN=self.raw_token)
+        cli = subprocess.run(
+            [sys.executable, str(script), 'claim', '--loop', 'discover', '--worker', 'smoke'],
+            cwd=self.repo, env=env, capture_output=True, text=True, timeout=12)
+        self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+        execution = json.loads(cli.stdout)['result']
+        self.assertEqual(execution['worker'], 'dev-b/smoke')
+        self.assertEqual(len(self.worker().executions('discover')), 1)
+
     def test_discover_lifecycle_over_http(self):
         w = self.worker()
         w.sync()
