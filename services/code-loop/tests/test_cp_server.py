@@ -164,6 +164,52 @@ class ServerTests(unittest.TestCase):
         crawl = cp_server._observer_crawl_factory(cfg_dir / 'control-plane.json')
         self.assertTrue(callable(crawl))
 
+    def test_async_sync_coalesces_and_exposes_terminal_state(self):
+        platform = self.platforms.setdefault('a__b', Platform())
+        original = platform.snapshot
+        started, release = threading.Event(), threading.Event()
+        def slow(known=None):
+            started.set()
+            if not release.wait(4):
+                raise OSError('test provider was not released')
+            return original(known)
+        platform.snapshot = slow
+        prefix = '/api/projects/a__b/sync'
+        try:
+            _, first = self.request('POST', prefix+'/start', {}, token=self.token)
+            job = first['result']['job_id']
+            self.assertTrue(started.wait(2))
+            _, second = self.request('POST', prefix+'/start', {}, token=self.token)
+            self.assertEqual(job, second['result']['job_id'])
+            _, pending = self.request('GET', prefix+'/status?job_id='+job, token=self.token)
+            self.assertEqual('RUNNING', pending['result']['state'])
+            status, _ = self.request('GET', '/api/projects/b__c/sync/status?job_id='+job,
+                                     token=self.token)
+            self.assertIn(status, (403,404))
+        finally:
+            release.set()
+        for _ in range(100):
+            _, answer = self.request('GET', prefix+'/status?job_id='+job, token=self.token)
+            if answer['result']['state'] != 'RUNNING':
+                break
+            time.sleep(.02)
+        self.assertEqual('SUCCEEDED', answer['result']['state'])
+        self.assertIn('items', answer['result']['result'])
+
+    def test_async_sync_worker_sees_failure_not_completion(self):
+        from codeloop.cp.github import GitHubError
+        from codeloop.cp.client import Client
+        from codeloop.cp.worker import WorkerService
+        platform = self.platforms.setdefault('a__b', Platform())
+        def failed_snapshot(known=None):
+            raise GitHubError('GET /issues/197/comments failed (URLError)')
+        platform.snapshot = failed_snapshot
+        cfg = {'url': 'http://127.0.0.1:%d' % self.port, 'project': 'a__b', 'timeout': 1}
+        worker = WorkerService({'server': cfg, 'state_dir': str(self.root/'worker')},
+                               Client(cfg, token=self.token))
+        with self.assertRaisesRegex(ValueError, 'SYNC_FAILED:.*GET /issues/197/comments'):
+            worker.sync()
+
     def test_health_needs_no_auth(self):
         status, env = self.request('GET', '/health')
         self.assertEqual(status, 200)

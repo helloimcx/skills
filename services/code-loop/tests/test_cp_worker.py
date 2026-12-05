@@ -197,6 +197,45 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(execution['worker'], 'dev-b/smoke')
         self.assertEqual(len(self.worker().executions('discover')), 1)
 
+    def test_real_cli_can_start_and_resume_wait_after_a_slow_sync(self):
+        self.worker()
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'control_plane.py'
+        env = dict(os.environ, CODE_LOOP_HOME=str(self.root / 'worker-home'),
+                   CODE_LOOP_CP_TOKEN=self.raw_token)
+        started, release = threading.Event(), threading.Event()
+        snapshot = self.platform.snapshot
+
+        def slow(known=None):
+            started.set()
+            if not release.wait(8):
+                raise OSError('test provider not released')
+            return snapshot(known)
+
+        self.platform.snapshot = slow
+
+        def cli(*args):
+            return subprocess.run([sys.executable, str(script), *args], cwd=self.repo,
+                                  env=env, capture_output=True, text=True, timeout=6)
+
+        try:
+            pending = cli('sync', '--wait-seconds', '1')
+            self.assertTrue(started.is_set())
+            self.assertEqual(pending.returncode, 2, pending.stdout + pending.stderr)
+            result = json.loads(pending.stdout)
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['code'], 'SYNC_PENDING')
+            job_id = result['job_id']
+            attached = json.loads(cli('sync', '--wait-seconds', '0').stdout)['result']
+            self.assertEqual(attached, {'job_id': job_id, 'state': 'RUNNING'})
+        finally:
+            release.set()
+        for _ in range(10):
+            outcome = json.loads(cli('sync-status', '--job', job_id).stdout)['result']
+            if outcome['state'] != 'RUNNING':
+                break
+        self.assertEqual(outcome['state'], 'SUCCEEDED')
+        self.assertIn('items', outcome['result'])
+
     def test_discover_lifecycle_over_http(self):
         w = self.worker()
         w.sync()

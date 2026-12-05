@@ -24,6 +24,12 @@ _APPLICABLE_POLICY = ('base', 'branch_prefixes', 'verification', 'verification_f
                       'required_checks', 'lease_seconds')
 
 
+class SyncPending(ValueError):
+    def __init__(self, job_id):
+        super().__init__('Sync is still running; check with sync-status --job ' + job_id)
+        self.job_id = job_id
+
+
 class WorkerService:
     def __init__(self, config, client=None):
         self.cfg = config
@@ -86,8 +92,31 @@ class WorkerService:
         return dict(self.cfg, **{k: frozen[k] for k in _APPLICABLE_POLICY if k in frozen})
 
     # -- coordination (server-side) ----------------------------------------
-    def sync(self):
-        return self.client.call('POST', self.client.endpoint('sync'), {}) or {}
+    def sync(self, wait_seconds=120):
+        try:
+            job = self.client.call('POST', self.client.endpoint('sync/start'), {})
+        except ValueError as exc:
+            if wait_seconds != 0 and str(exc) == 'CP_SERVER_REJECTED: 404 NOT_FOUND':
+                return self.client.call('POST', self.client.endpoint('sync'), {}) or {}
+            raise
+        if wait_seconds == 0:
+            return job
+        deadline = time.monotonic() + wait_seconds
+        while job['state'] == 'RUNNING':
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SyncPending(job['job_id'])
+            time.sleep(min(0.75, remaining))
+            job = self.sync_status(job['job_id'])
+        if job['state'] == 'SUCCEEDED':
+            return job['result']
+        if job['state'] == 'FAILED':
+            raise ValueError('SYNC_FAILED: ' + job['error'])
+        raise ValueError('SYNC_JOB_INVALID: unknown job state')
+
+    def sync_status(self, job_id):
+        return self.client.call('GET', self.client.endpoint('sync/status')
+                                + '?' + urlencode({'job_id': job_id}))
 
     def claim(self, loop, worker=None, item_id=None, ttl=None):
         return self.claim_raw(loop, worker, item_id, ttl=ttl).get('execution')
