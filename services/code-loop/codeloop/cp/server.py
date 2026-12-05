@@ -6,6 +6,8 @@ order: bearer token → machine liveness → (writes only) enabled + grant.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+from concurrent.futures import Future
 import json
 import re
 import socket
@@ -13,18 +15,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import threading
 import time
+from uuid import uuid4
 
 from .. import agent_runners
 from . import ws as ws_proto
 from .capabilities import CapabilityProjection, spawn_options
+from .github import GitHubError
 from .protocol import (PROTOCOL_HEADER, PROTOCOL_VERSION, MAX_BODY,
                        ProtocolError, dumps, envelope_fail, envelope_ok)
 from .registry import Registry, RegistryError
 from .runtime import load_server_config
 from .service import Service
 
-READ_VERBS = {'sync', 'status', 'list', 'executions'}
-WRITES = {'claim', 'bind', 'verify', 'report', 'abandon', 'publish/begin', 'publish/commit',
+READ_VERBS = {'sync', 'sync/status', 'status', 'list', 'executions'}
+WRITES = {'sync/start', 'claim', 'claim/replayable', 'bind', 'verify', 'report', 'abandon', 'publish/begin', 'publish/commit',
           'command_ack', 'command_progress'}
 LOOPS = ('discover', 'handler', 'reviewer')
 
@@ -33,6 +37,81 @@ LOOPS = ('discover', 'handler', 'reviewer')
 WS_PING_SECONDS = 30
 
 
+
+
+class RefreshJob(Future):
+    def __init__(self):
+        super().__init__()
+        self.id = uuid4().hex
+
+    def status(self):
+        base = {'job_id': self.id}
+        if not self.done():
+            return dict(base, state='RUNNING')
+        error = self.exception()
+        if error is not None:
+            # The GitHub adapter deliberately strips response bodies and auth.
+            # Other failures are logged by the coordinator and not exposed here.
+            detail = str(error)[:200] if isinstance(error, GitHubError) else type(error).__name__
+            return dict(base, state='FAILED', error=detail)
+        return dict(base, state='SUCCEEDED', result=self.result())
+
+
+class ClaimRefresh:
+    """One sync per hosted project; claim paths only enqueue it."""
+    def __init__(self, sync):
+        self._sync = sync
+        self._lock = threading.Lock()
+        self._pending = {}
+        self._failures = {}
+        self._completed = OrderedDict()
+
+    def request(self, key, explicit=False):
+        with self._lock:
+            if key in self._pending:
+                return self._pending[key]
+            _, retry_at = self._failures.get(key, (0, 0))
+            if not explicit and time.monotonic() < retry_at:
+                return None
+            result = self._pending[key] = RefreshJob()
+            try:
+                threading.Thread(target=self._run, args=(key, result),
+                                 name='cp-claim-refresh', daemon=True).start()
+            except RuntimeError:
+                self._pending.pop(key)
+                raise
+            return result
+
+    def status(self, key, job_id):
+        with self._lock:
+            job = self._pending.get(key)
+            if job is None or job.id != job_id:
+                job = self._completed.get((key, job_id))
+        if job is None:
+            raise ProtocolError(404, 'SYNC_JOB_NOT_FOUND', 'unknown or expired sync job')
+        return job.status()
+
+    def _run(self, key, job):
+        try:
+            value = self._sync(key)
+        except Exception as exc:
+            with self._lock:
+                failures, _ = self._failures.get(key, (0, 0))
+                failures = min(failures + 1, 5)
+                self._failures[key] = (failures, time.monotonic() + min(30, 2 ** failures))
+                self._finish(key, job)
+                job.set_exception(exc)
+        else:
+            with self._lock:
+                self._failures.pop(key, None)
+                self._finish(key, job)
+                job.set_result(value)
+
+    def _finish(self, key, job):
+        self._completed[key, job.id] = job
+        if len(self._completed) > 64:
+            self._completed.popitem(last=False)
+        self._pending.pop(key)
 
 
 class Coordinator:
@@ -50,6 +129,14 @@ class Coordinator:
         # operator subscription at the write point itself.
         self.event_sink = None
         self.worker_task_sink = None
+        self.claim_refresh = ClaimRefresh(self._sync_project)
+
+    def _sync_project(self, key):
+        service = self.service_for(key)
+        try:
+            return service.sync()
+        finally:
+            service.store.db.close()
 
     def service_for(self, key):
         if not re.fullmatch(r'[A-Za-z0-9_.\-]+__[A-Za-z0-9_.\-]+', key or ''):
@@ -618,8 +705,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # The committed response may have been lost. Don't try to send a
+            # second response; replayable claims retain the original result.
+            self.close_connection = True
 
     def _body(self):
         length = self.headers.get('Content-Length')
@@ -653,15 +745,28 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch_project(self, key, verb, body, machine):
         registry = self.coordinator.registry()
         try:
-            if machine is not None and (verb in WRITES or verb == 'executions'):
+            if machine is not None and (verb in WRITES or verb in ('executions', 'sync/status')):
                 try:
                     registry.require_write_access(machine, key)
                 except RegistryError as exc:
                     status = 401 if str(exc).startswith('MACHINE_REVOKED') else 403
                     raise ProtocolError(status, str(exc), str(exc)) from None
+            if verb == 'sync':
+                return self.coordinator.claim_refresh.request(key, explicit=True).result()
+            if verb == 'sync/start':
+                return self.coordinator.claim_refresh.request(key, explicit=True).status()
+            if verb == 'sync/status':
+                return self.coordinator.claim_refresh.status(key, body.get('job_id'))
             service = self.coordinator.service_for(key)
             try:
                 return _invoke(service, verb, body, machine)
+            except ValueError as exc:
+                if verb in ('claim', 'claim/replayable') and str(exc).startswith(
+                        'SNAPSHOT_UNKNOWN_OR_STALE:'):
+                    self.coordinator.claim_refresh.request(key)
+                    raise ProtocolError(200, 'SNAPSHOT_UNKNOWN_OR_STALE',
+                                        'SNAPSHOT_UNKNOWN_OR_STALE: retry after background refresh') from None
+                raise
             finally:
                 service.store.db.close()
         finally:
@@ -795,7 +900,7 @@ class Handler(BaseHTTPRequestHandler):
         key, verb = match.group(1), match.group(2) or 'status'
         if verb not in READ_VERBS and verb not in WRITES:
             raise ProtocolError(404, 'NOT_FOUND', 'unknown verb: ' + verb)
-        if method != ('GET' if verb in ('status', 'list', 'executions') else 'POST'):
+        if method != ('GET' if verb in ('status', 'list', 'executions', 'sync/status') else 'POST'):
             raise ProtocolError(405, 'METHOD_NOT_ALLOWED', 'wrong method for ' + verb)
         body = self._body() if method == 'POST' else self._query()
         result = self._dispatch_project(key, verb, body, machine)
@@ -917,22 +1022,24 @@ def _execution_status(service, execution_id):
     return dict(row) if row is not None else None
 
 
-def _invoke_claim(service, body, machine):
+def _invoke_claim(service, body, machine, replayable=False):
     ttl = body.get('ttl')
     if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, int) or ttl <= 0):
         raise ProtocolError(400, 'INVALID_REQUEST', 'ttl must be a positive integer')
-    suffix = (body.get('worker') or '').strip()
-    # The enrolled machine name is the identity authority; the suffix is
-    # the session/loop label. No suffix appends no label — the previous
-    # fallback built '<machine><machine>' instead of a bare machine name.
+    loop, suffix, item = body.get('loop'), body.get('worker'), body.get('item')
+    if loop not in LOOPS or (suffix is not None and not isinstance(suffix, str)) or (
+            item is not None and not isinstance(item, str)):
+        raise ProtocolError(400, 'INVALID_REQUEST', 'invalid loop, worker, or item')
+    suffix = (suffix or '').strip()
+    # The enrolled machine supplies the identity; clients only name a lane.
     worker = machine['name'] + ('/' + suffix if suffix else '')
-    execution = service.claim(body['loop'], worker, body.get('item'), ttl=ttl)
-    if execution is None:
-        return {'execution': None, 'item': None, 'policy': service.policy(),
-                'blocked_by': service.store.last_blocked}
-    item = dict(service.store.db.execute('SELECT * FROM work_items WHERE id=?',
-                                         (execution['item_id'],)).fetchone())
-    return {'execution': execution, 'item': item, 'policy': service.policy()}
+    request = None
+    if replayable:
+        request_id = body.get('request_id')
+        if not isinstance(request_id, str) or not re.fullmatch(r'[0-9a-f]{32}', request_id):
+            raise ProtocolError(400, 'INVALID_REQUEST', 'request_id must be a UUID hex string')
+        request = (machine['id'], request_id, json.dumps([loop, suffix, item, ttl]))
+    return service.remote_claim(loop, worker, item, ttl, request)
 
 
 def _invoke_round_write(service, verb, body):
@@ -1115,8 +1222,8 @@ def _invoke(service, verb, body, machine):
             limit = _task_query_int(body, 'limit', default=20, minimum=1, maximum=100)
             return {'executions': _recent_executions(service, body.get('loop'), limit)}
         return {'executions': _active_executions(service, body.get('loop'))}
-    if verb == 'claim':
-        return _invoke_claim(service, body, machine)
+    if verb in ('claim', 'claim/replayable'):
+        return _invoke_claim(service, body, machine, replayable=verb.endswith('/replayable'))
     if verb in ('bind', 'verify', 'report'):
         return _invoke_round_write(service, verb, body)
     if verb == 'abandon':
