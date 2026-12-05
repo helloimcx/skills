@@ -13,6 +13,10 @@ code-loop 的机器本地确定性运行时（服务单元）：Control Plane �
 - 控制面服务和看板采集入口在运行时读取 `CODE_LOOP_HOME` 作为默认数据目录；测试也应隔离 `HOME`、凭据和会话归档。其他组件的导入期默认路径不属于此保证。
 - **远程接入（可选）**：局域网/VPN 内其他开发机可作为 discover/handler/reviewer worker 接入。协调状态单点在服务端（SQLite/BEGIN IMMEDIATE/fencing/租约/outbox 语义零改动），worker 本地执行 worktree 校验、验证命令与 git push，经 TLS（ca 钉扎或 TOFU 指纹）+ 每机器 Bearer token 通信。统一管理（注册/授权/启停/吊销）只走服务端本机 `cp_server.py`，不开网络管理端点。契约与部署见 `skills/code-loop/references/control-plane.md` 远程模式一节。
 
+## PR 工作项版本
+
+PR 工作项版本保留 head/base SHA、PR/Issue 内容、评审、检查和考题策略。GitHub 嵌套 `head.repo` / `base.repo` 只纳入仓库身份及访问/生命周期字段，不纳入仓库大小等变化计数。原始观察数据不改；升级时只有旧策略与语义输入均等价才沿用现有版本。
+
 ## 面板 SQLite 连接与 CPU 排查
 
 面板在启动时通过 `dash.schema.connect()` 初始化数据库。生产 HTTP 查询、POST 的项目/Issue 校验和后台快照刷新，每次通过 `connect_readonly()` 打开自己拥有的只读连接，在同一线程内完成查询、取完结果后关闭；采集和回复仍使用各自的写连接。只读连接不重复建表或切换 WAL。
