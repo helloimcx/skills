@@ -17,6 +17,10 @@ code-loop 的机器本地确定性运行时（服务单元）：Control Plane �
 
 Handler 把最终改动提交到本地，然后执行 `verify → report → publish`。普通 PR 通过 `create_pr` 或 `edit_pr` 报告；只有 `publish` 在重查 GitHub 原始输入、验证证据和租约后，代表本轮推送验证过的提交并写入 PR。有些旧定时任务或项目入口写着先手动推送，必须改为上述顺序，否则控制面会把提前改变的 PR head 判为 `STALE_INPUT`。外部改动的拒绝规则不变。
 
+## PR 工作项版本
+
+PR 工作项版本保留 head/base SHA、PR/Issue 内容、评审、检查和考题策略。GitHub 嵌套 `head.repo` / `base.repo` 只纳入仓库身份及访问/生命周期字段，不纳入仓库大小等变化计数。原始观察数据不改；升级时只有旧策略与语义输入均等价才沿用现有版本。
+
 ## 面板 SQLite 连接与 CPU 排查
 
 面板在启动时通过 `dash.schema.connect()` 初始化数据库。生产 HTTP 查询、POST 的项目/Issue 校验和后台快照刷新，每次通过 `connect_readonly()` 打开自己拥有的只读连接，在同一线程内完成查询、取完结果后关闭；采集和回复仍使用各自的写连接。只读连接不重复建表或切换 WAL。
