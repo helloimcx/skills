@@ -420,9 +420,10 @@ class RemoteCoordinatorTests(unittest.TestCase):
         claim = coordinator.claim(88)
         self.assertEqual('exec-9', claim['id'])
         method, path, body = client.calls[0]
-        self.assertEqual(('POST', '/api/projects/a__b/claim'), (method, path))
-        self.assertEqual(('reviewer', 'review:88', 300),
-                         (body['worker'], body['item'], body['ttl']))
+        self.assertEqual(('POST', '/api/projects/a__b/claim/replayable'), (method, path))
+        self.assertRegex(body['request_id'], r'^[0-9a-f]{32}$')
+        self.assertEqual(('reviewer', 'reviewer', 'review:88', 300),
+                         (body['loop'], body['worker'], body['item'], body['ttl']))
 
     def test_pr_facts_come_from_the_claim_response(self):
         worker = make_worker(self.tmp.name, FakeClient(result=self.claim_result))

@@ -5,7 +5,6 @@ standalone dashboard (same handler factory), so the tests here assert the
 mounting — loopback-only binding, live routes on the merged process, and the
 retired standalone entry's refusal."""
 import json
-import os
 import sys
 import tempfile
 import threading
@@ -51,8 +50,8 @@ class MergedUiListenerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self._code_loop_home = os.environ.get('CODE_LOOP_HOME')
-        os.environ['CODE_LOOP_HOME'] = str(self.root / 'home')
+        self.home_patch = patch.object(cp_server, 'data_home', return_value=self.root)
+        self.home_patch.start()
         self._operator_wired = set(operator_face.WIRED)
         self._operator_executor = operator_face._EXECUTOR
         self._db = collect.DEFAULT_DB
@@ -68,10 +67,7 @@ class MergedUiListenerTests(unittest.TestCase):
         operator_face.WIRED.clear()
         operator_face.WIRED.update(self._operator_wired)
         operator_face._EXECUTOR = self._operator_executor
-        if self._code_loop_home is None:
-            os.environ.pop('CODE_LOOP_HOME', None)
-        else:
-            os.environ['CODE_LOOP_HOME'] = self._code_loop_home
+        self.home_patch.stop()
         self.tmp.cleanup()
 
     def test_ui_serves_views_from_the_merged_process(self):

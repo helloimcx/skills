@@ -323,6 +323,14 @@ class PurityTests(Harness):
         self.assertIn(str(self.tmp / 'handler.md'), prompt)
         self.assertIn(str(self.tmp / 'prompt.md'), prompt)
 
+    def test_handler_trigger_never_instructs_an_early_push(self):
+        self.gitea = FakeGitea([plain_issue(7, '[BUG] x')])
+        over = {"spawn": {"prompt_template": "RULES={rules_doc}; ENTRY={entry_doc}"}}
+        prompt = self.fire(cfg_over=over)['prompt']
+        self.assertIn('verify → report → publish', prompt)
+        self.assertIn('不要手动 git push', prompt)
+        self.assertIn('edit_pr', prompt)
+
     def test_custom_template_substitution(self):
         over = {"spawn": {"prompt_template": "RULES={rules_doc}; ENTRY={entry_doc}"}}
         self.gitea = FakeGitea([plain_issue(7, '[BUG] x')])
@@ -502,6 +510,14 @@ class BuildRoundPromptTests(unittest.TestCase):
         self.assertIn('判定归属', validation)
         self.assertIn('当前基线也红或环境故障时不编辑 PR', validation)
         self.assertIn('无法从 head/base 验证证据判定失败归属', validation)
+
+    def test_unscoped_handler_prompt_routes_delivery_through_publish(self):
+        self._write(self.handler_doc)
+        prompt = trigger.build_round_prompt('handler', self.row)
+        self.assertIn('verify → report → publish', prompt)
+        self.assertIn('不要手动 git push', prompt)
+        self.assertIn('create_pr', prompt)
+        self.assertIn('edit_pr', prompt)
 
     def test_handler_entry_doc_is_a_soft_convention(self):
         self._write(self.handler_doc)
