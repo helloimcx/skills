@@ -51,6 +51,13 @@ DEFAULT_PROMPT_TEMPLATE_NO_ENTRY = (
     "项目入口文档不存在，绑定项与覆盖项以本轮定向指令为准，"
     "最终只输出规则文档规定的简短总结。"
     "跨轮状态只认 state 文件，不依赖本会话之前的记忆。")
+# The Control Plane owns the push. A direct push before report changes the
+# observed PR head, invalidating the live claim just like an outside edit.
+HANDLER_DELIVERY_CONTRACT = (
+    '\nHandler 普通 PR 交付必须先在本地提交，再按 verify → report → publish。'
+    '新 PR 报 create_pr，修复已有 PR 报 edit_pr；只由 CP publish 推送和创建/更新 PR。'
+    '不要手动 git push，也不要在 publish 前用 gh/API 创建或编辑 PR。'
+    '本发布顺序优先于项目入口中的旧版交付步骤。')
 # The dashboard's manual review trigger is the one place a value other than
 # the two doc paths may reach a prompt: a card click carries its target PR
 # number, validated as a positive int before it is ever formatted in here.
@@ -226,7 +233,8 @@ def build_round_prompt(loop, row, number=None, round_claim=None):
         if round_claim is not None:
             raise ValueError('ROUND_CLAIM_WITHOUT_TARGET: round_claim needs a PR number')
         rules_doc, entry_doc = _round_docs(loop, spec, row)
-        return _round_bootstrap(rules_doc, entry_doc)
+        prompt = _round_bootstrap(rules_doc, entry_doc)
+        return prompt + HANDLER_DELIVERY_CONTRACT if loop == 'handler' else prompt
     if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
         raise ValueError('TARGET_INVALID: number must be a positive integer')
     if round_claim is None:
@@ -626,6 +634,8 @@ def run(cfg_path, mode='run', dry_run=False, now=None, github_factory=None,
             return finish(_decision('SKIPPED_DAILY_CAP', matched, 'daily cap reached'))
         prompt = cfg['spawn']['prompt_template'].format(
             rules_doc=cfg['rules_doc'], entry_doc=cfg['entry_doc'])
+        if cfg['loop'] == 'handler':
+            prompt += HANDLER_DELIVERY_CONTRACT
         if mode == 'check':
             return finish(_decision('MATCHED', matched, 'check only', prompt=prompt))
         # Seen is marked on the attempt, not the outcome: a failed spawn must
