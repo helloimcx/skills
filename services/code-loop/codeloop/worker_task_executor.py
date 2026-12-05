@@ -650,11 +650,20 @@ class WorkerTaskExecutor:
             if not isinstance(call_id, str) or not call_id:
                 return {'status': 'unsupported'}
             status = str(state.get('status') or '').lower()
+            status = {'complete': 'completed', 'success': 'completed',
+                      'error': 'failed'}.get(status, status)
             previous = calls.get(call_id)
-            terminal = ('completed', 'complete', 'success', 'error')
-            if previous and previous[0] in terminal and status in terminal and previous[0] != status:
-                return {'status': 'ambiguous'}
+            terminal = ('completed', 'failed')
+            if previous and previous[0] in terminal:
+                if status in terminal and previous[0] != status:
+                    return {'status': 'ambiguous'}
+                # Progress updates cannot erase a terminal result. Keep it so
+                # a later conflicting terminal result is checked against it.
+                status = previous[0]
             session_id = WorkerTaskExecutor._child_session_id(state)
+            if (previous and previous[1] and session_id
+                    and previous[1] != session_id):
+                return {'status': 'ambiguous'}
             call_input = state.get('input')
             if 'input' in state and not isinstance(call_input, dict):
                 return {'status': 'unsupported'}
@@ -671,9 +680,9 @@ class WorkerTaskExecutor:
         call_id, (status, session_id, call_input) = next(iter(calls.items()))
         if call_input is not None and not WorkerTaskExecutor._bound_to_execution(call_input, execution_id):
             return {'status': 'unbound'}
-        if status == 'error':
+        if status == 'failed':
             return {'status': 'failed'}
-        if status not in ('completed', 'complete', 'success'):
+        if status != 'completed':
             return {'status': 'incomplete'}
         return {'status': 'completed', 'tool_call_id': call_id,
                 'session_id': session_id, 'error': None}
@@ -690,21 +699,21 @@ class WorkerTaskExecutor:
 
     @staticmethod
     def _child_session_id(value):
-        if isinstance(value, dict):
-            for key in ('sessionID', 'sessionId', 'session_id',
-                        'childSessionId', 'child_session_id'):
-                candidate = value.get(key)
-                if isinstance(candidate, str) and candidate.startswith('ses_'):
+        if not isinstance(value, dict):
+            return None
+        # Only runtime-produced output/metadata can identify the child. The
+        # input may contain arbitrary prompt data and is never identity proof.
+        fields = ('sessionID', 'sessionId', 'session_id',
+                  'childSessionId', 'child_session_id')
+        for source in ('output', 'metadata'):
+            container = value.get(source)
+            if not isinstance(container, dict):
+                continue
+            for key in fields:
+                candidate = container.get(key)
+                if (isinstance(candidate, str)
+                        and re.fullmatch(r'ses_[A-Za-z0-9_-]{1,120}', candidate)):
                     return candidate
-            for item in value.values():
-                found = WorkerTaskExecutor._child_session_id(item)
-                if found:
-                    return found
-        elif isinstance(value, list):
-            for item in value:
-                found = WorkerTaskExecutor._child_session_id(item)
-                if found:
-                    return found
         return None
 
     def _repair_pr(self, task):

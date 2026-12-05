@@ -123,6 +123,41 @@ class NativeEvidenceTests(unittest.TestCase):
         self.assertEqual('failed', failure['status'])
         self.assertNotIn('secret-example', str(failure))
 
+    def test_opencode_terminal_failure_survives_later_progress_and_completion_conflicts(self):
+        parent = {'type': 'text', 'sessionID': 'ses_parent'}
+
+        def event(status):
+            return {'type': 'tool_use', 'sessionID': 'ses_parent',
+                    'part': {'id': 'call_handler', 'tool': 'task',
+                             'state': {'status': status,
+                                       'input': {'prompt': 'execution=execution-1'}}}}
+
+        for failed in ('error', 'failed'):
+            with self.subTest(failed=failed):
+                self.assertEqual('failed', self.evidence(parent, event(failed),
+                                                         agent='opencode')['status'])
+                self.assertEqual('ambiguous', self.evidence(
+                    parent, event(failed), event('running'), event('completed'),
+                    agent='opencode')['status'])
+                self.assertEqual('ambiguous', self.evidence(
+                    parent, event('completed'), event('pending'), event(failed),
+                    agent='opencode')['status'])
+
+    def test_opencode_session_id_comes_from_output_not_input(self):
+        event = {'type': 'tool_use', 'sessionID': 'ses_parent',
+                 'part': {'id': 'call_handler', 'tool': 'task',
+                          'state': {'status': 'completed',
+                                    'input': {'prompt': 'execution=execution-1',
+                                              'sessionId': 'ses_synthetic_private_input'},
+                                    'output': {'sessionId': 'ses_real_child'}}}}
+        projected = WorkerTaskExecutor._repair_log_event(
+            json.dumps(event), 'opencode', 'execution-1', b'key')
+        self.assertNotIn('ses_synthetic_private_input', projected)
+        self.assertIn('ses_real_child', projected)
+        evidence = self.evidence({'type': 'text', 'sessionID': 'ses_parent'},
+                                 json.loads(projected), agent='opencode')
+        self.assertEqual('ses_real_child', evidence['session_id'])
+
     def test_legacy_opencode_completed_event_without_input(self):
         parent = {'type': 'text', 'sessionID': 'ses_parent'}
         event = {'type': 'tool_use', 'sessionID': 'ses_parent',
@@ -181,6 +216,30 @@ class RepairEvidenceIntegrationTests(unittest.TestCase):
                 self.executor(task_in)
             self.assertIn('state=UNKNOWN', str(caught.exception))
             self.assertNotIn('secret-cp-state', str(caught.exception))
+
+    def test_opencode_executor_returns_only_projected_output_session_id(self):
+        self.agent._coordinator_runtime = lambda *args: ('opencode', None, ['opencode', 'run'])
+        self.agent.runtime_result.stdout = stream(
+            {'type': 'text', 'sessionID': 'ses_parent'},
+            {'type': 'tool_use', 'sessionID': 'ses_parent',
+             'part': {'id': 'call_handler', 'tool': 'task',
+                      'state': {'status': 'completed',
+                                'input': {'prompt': 'execution=execution-1',
+                                          'sessionId': 'ses_synthetic_private_input'},
+                                'output': {'sessionId': 'ses_real_child'}}}})
+        self.agent.handler_execution_state = 'SUCCEEDED'
+        task_in = task('pr.repair', payload={'number': 42, 'reasons': ['changes_requested']})
+        prepared = {'execution': 'execution-1', 'token': 7,
+                    'worktree': str(self.root / 'worktree'), 'branch': 'fix/repair-pr-42',
+                    'head_ref': 'feature/example', 'task': 'PR_REVIEW_FIX',
+                    'repair_reasons': ['changes_requested'], 'head_sha': 'abc'}
+        with patch('codeloop.worker_task_executor.review_round.prepare_round', return_value=prepared), \
+             patch('codeloop.worker_task_executor.trigger.build_round_prompt', return_value='prompt'):
+            outcome = self.executor(task_in)
+        self.assertEqual('ses_real_child', outcome['handler']['session_id'])
+        log = Path(outcome['log_path']).read_text()
+        self.assertNotIn('ses_synthetic_private_input', log)
+        self.assertIn('ses_real_child', log)
 
     def test_mismatched_cp_identity_and_runtime_error_never_succeed_or_leak(self):
         self.agent._coordinator_runtime = lambda *args: ('claude', None, ['claude', '-p'])
