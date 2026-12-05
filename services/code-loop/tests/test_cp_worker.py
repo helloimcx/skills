@@ -416,9 +416,13 @@ class WorkerTests(unittest.TestCase):
         # PR #2 mergeable=false → PR_CONFLICT_RESOLUTION repair item; the
         # worker runs on a temp repair branch but the push must land on the
         # original PR branch (target_branch resolved server-side).
+        old_head = git(self.repo, 'rev-parse', 'HEAD')
+        target = 'refs/heads/fix/mocx/bug'
+        bare = self.root / 'origin.git'
+        git(self.repo, 'push', 'origin', old_head + ':' + target)
         self.platform.data['prs'] = [{'number': 2, 'state': 'open', 'title': 'fix',
                                       'body': 'Closes #1',
-                                      'head': {'sha': git(self.repo, 'rev-parse', 'HEAD'),
+                                      'head': {'sha': old_head,
                                                'ref': 'fix/mocx/bug'},
                                       'base': {'sha': 'base1', 'ref': 'main'}, 'merged': False,
                                       'mergeable': False, 'draft': False,
@@ -440,9 +444,22 @@ class WorkerTests(unittest.TestCase):
                  {'decision': 'APPROVE', 'reviewer': 'other-reviewer', 'summary': 'resolved',
                   'action': 'edit_pr', 'payload': {'number': 2, 'title': 'fix',
                                                    'body': 'conflict resolved'}})
-        w.publish(execution['id'], execution['token'])
-        bare = self.root / 'origin.git'
-        self.assertEqual(resolved, git(bare, 'rev-parse', 'refs/heads/fix/mocx/bug'))
+        # Report is still on the claim's remote head. On publication, the
+        # CP must push the verified commit before the first platform write.
+        self.assertEqual(old_head, git(bare, 'rev-parse', target))
+        self.assertEqual([], self.platform.writes)
+        write = self.platform.write
+
+        def check_verified_push(action, payload):
+            self.assertEqual('edit_pr', action)
+            self.assertEqual(2, payload['number'])
+            self.assertEqual(resolved, git(bare, 'rev-parse', target))
+            return write(action, payload)
+
+        self.platform.write = check_verified_push
+        receipt = w.publish(execution['id'], execution['token'])
+        self.assertEqual(receipt, self.platform.writes[-1][2])
+        self.assertEqual(resolved, git(bare, 'rev-parse', target))
         with self.assertRaises(subprocess.CalledProcessError):
             git(bare, 'rev-parse', 'refs/heads/feature/mocx/repair-pr-2')
         status = w.status()
