@@ -1,41 +1,238 @@
-"""Safe, deterministic Operator signal-gate drills using an isolated store."""
+"""Rule-only Operator drills over isolated dashboard and operator stores."""
 import tempfile
+import time
+from pathlib import Path
 
-from . import config, ingest, store
+from ..dash import health as dash_health
+from ..dash import store as dash_store
+from . import config, face, ingest, store
 
 
 SCENARIOS = (
-    {'name': 'worker-disconnected', 'rule': 'worker_stall', 'key': 'drill-worker',
-     'expected': 'fired', 'action': 'diagnose worker and propose service.start_if_missing'},
-    {'name': 'collection-stale', 'rule': 'collect_stale', 'key': 'drill-collect',
-     'expected': 'fired', 'action': 'propose collect_refresh'},
-    {'name': 'model-unavailable', 'rule': 'model_unavailable', 'key': 'drill-model',
-     'expected': 'skipped_rule', 'action': 'escalate to human; no model call'},
+    {'name': 'worker-disconnected',
+     'facts': {'worker': {'name': 'drill-worker', 'loop': 'discover',
+                          'last_claim_age_seconds': 64801}}},
+    {'name': 'collection-stale',
+     'facts': {'last_ok_collect_age_seconds': 4501}},
+    {'name': 'model-unavailable',
+     'facts': {'model': {'name': 'drill-model', 'available': False}}},
 )
 
+# These are independent acceptance expectations. The detection, diagnosis and
+# action-planning path below never reads them.
+EXPECTED = {
+    'worker-disconnected': {
+        'rule': 'worker_stall', 'gate_decision': 'fired',
+        'diagnosis': 'worker_stalled', 'actions': ['service.start_if_missing']},
+    'collection-stale': {
+        'rule': 'collect_stale', 'gate_decision': 'fired',
+        'diagnosis': 'collection_stale', 'actions': ['collect_refresh']},
+    'model-unavailable': {
+        'rule': 'model_unavailable', 'gate_decision': 'skipped_rule',
+        'diagnosis': 'model_unavailable', 'actions': ['escalate_human']},
+}
 
-def run_drill():
-    """Run built-in scenarios against a throwaway SQLite store; never dispatch."""
+ORG_REPO = 'drill__isolated'
+
+
+def _seed_dashboard_facts(db, facts, now):
+    """Write only synthetic facts through the dashboard's normal store API."""
+    last_ok = facts.get('last_ok_collect_at', now)
+    pid = dash_store.upsert_project(
+        db, ORG_REPO, 'drill-only', enabled=1, last_ok_collect_at=last_ok)
+
+    worker = facts.get('worker')
+    if worker:
+        last_claim = now - worker['last_claim_age_seconds']
+        dash_store.replace_machines(db, [{
+            'id': 'drill-machine', 'name': worker['name'], 'enabled': 1,
+            'revoked': 0, 'created_at': last_claim, 'last_seen': last_claim,
+            'last_addr': '127.0.0.1', 'agent_version': 'drill',
+            'projects': ORG_REPO,
+        }])
+        dash_store.replace_runtime(db, pid, {
+            'work_items': [{
+                'id': 1, 'key': 'drill-discover', 'kind': worker['loop'],
+                'state': 'SUCCEEDED', 'priority': 0, 'version': 1,
+                'payload': '{}', 'resources': '[]', 'created_at': last_claim,
+            }],
+            'executions': [{
+                'id': 1, 'item_id': 1,
+                'worker': worker['name'] + '/' + worker['loop'],
+                'state': 'SUCCEEDED', 'result': '{}', 'worktree': '',
+                'branch': '', 'head': '', 'expires_at': None,
+                'created_at': last_claim,
+            }],
+            'leases': [], 'outbox': [], 'cp_events': [], 'commands': [],
+        })
+
+
+def detect_signals(db, facts, now):
+    """Use the production dashboard alert rules, plus the model sensor fact.
+
+    Model availability is not currently a dashboard health rule. The drill
+    injects that sensor's deterministic alert into the same production Operator
+    ingest gate so the self-dependency guard is tested as well.
+    """
+    # Keep discover's separate loop_stall rule just above the fixture's age so
+    # this case isolates the worker-specific detector at its default threshold.
+    signals = dash_health.alerts(db, now=now,
+                                 config={'loop_stall_seconds': 64802})
+    model = facts.get('model')
+    if model and not model.get('available', True):
+        signals.append({
+            'severity': 'warn', 'rule': 'model_unavailable',
+            'org_repo': ORG_REPO, 'key': 'model-' + model['name'],
+            'message': 'model provider %s is unavailable' % model['name'],
+        })
+    return signals
+
+
+def _diagnose(signal, gate_decision, facts, now):
+    """Apply deterministic diagnosis rules to observed evidence."""
+    if signal is None:
+        return {'category': 'no_signal', 'summary': 'No signal was detected',
+                'evidence': []}
+    rule = signal.get('rule')
+    if rule == 'worker_stall':
+        worker = facts.get('worker') or {}
+        age = worker.get('last_claim_age_seconds', 0)
+        summary = ('Worker %s has no recent %s claim (%.0f seconds); '
+                   'the worker or its scheduler may be unavailable.'
+                   % (worker.get('name', 'unknown'),
+                      worker.get('loop', 'unknown'), age))
+        return {'category': 'worker_stalled', 'summary': summary,
+                'subject': worker.get('name', 'unknown'),
+                'evidence': [signal.get('message', ''),
+                             'last_claim_age_seconds=%d' % age]}
+    if rule == 'collect_stale':
+        age = facts.get('last_ok_collect_age_seconds', 0)
+        return {'category': 'collection_stale',
+                'summary': 'Last successful collection is %.0f seconds old.' % age,
+                'subject': ORG_REPO,
+                'evidence': [signal.get('message', ''),
+                             'last_ok_collect_age_seconds=%d' % age]}
+    if rule == 'model_unavailable':
+        model = facts.get('model') or {}
+        return {'category': 'model_unavailable',
+                'summary': ('Model provider %s is unavailable; the Operator gate '
+                            'rejected this unapproved rule (%s), so no model round '
+                            'should be spawned.'
+                            % (model.get('name', 'unknown'),
+                               (gate_decision or {}).get('reason', 'no gate reason'))),
+                'subject': model.get('name', 'unknown'),
+                'evidence': [signal.get('message', '')]}
+    return {'category': 'unknown_signal',
+            'summary': 'No deterministic diagnosis rule matches %s.' % rule,
+            'evidence': [signal.get('message', '')]}
+
+
+def _plan_actions(diagnosis, allowed_actions):
+    """Select a proposed action from diagnosed category and real allowlists."""
+    policy = {
+        'worker_stalled': ('service.start_if_missing',
+                           'Check whether the registered worker service is running.'),
+        'collection_stale': ('collect_refresh',
+                             'Request a refresh of the isolated project snapshot.'),
+        'model_unavailable': ('escalate_human',
+                              'Model unavailable; human follow-up is required.'),
+    }
+    choice = policy.get(diagnosis.get('category'))
+    if choice is None:
+        return []
+    verb, detail = choice
+    if verb not in allowed_actions:
+        return []
+    target = diagnosis.get('subject', '')
+    if diagnosis.get('category') == 'model_unavailable':
+        target = ORG_REPO + ':' + target
+    return [{'verb': verb, 'target': target, 'detail': detail}]
+
+
+def _record_intents(actions, allowed_actions):
+    """A dry-run executor that records valid intents and performs no action."""
+    receipts = []
+    for action in actions:
+        verb = action.get('verb')
+        receipts.append({
+            'verb': verb, 'target': action.get('target', ''),
+            'recorded': verb in allowed_actions,
+            'state': 'INTENT_RECORDED' if verb in allowed_actions else 'REJECTED',
+        })
+    return receipts
+
+
+def _assertions(name, signals, decisions, diagnosis, actions, intents, allowed):
+    expected = EXPECTED[name]
+    actual_actions = [action.get('verb') for action in actions]
+    signal = signals[0] if signals else None
+    decision = decisions[0] if decisions else None
+    checks = {
+        'signal_count_matches_expected': len(signals) == 1,
+        'signal_matches_expected': bool(signal)
+        and signal.get('rule') == expected['rule'],
+        'gate_matches_expected': (decision or {}).get('decision')
+        == expected['gate_decision'],
+        'diagnosis_matches_expected': diagnosis.get('category')
+        == expected['diagnosis'],
+        'actions_match_expected': actual_actions == expected['actions'],
+        'actions_are_allowlisted': all(action in allowed for action in actual_actions),
+        'action_intents_recorded': len(intents) == len(actions)
+        and all(intent['recorded'] for intent in intents),
+    }
+    checks['passed'] = all(checks.values())
+    return checks
+
+
+def run_drill(now=None):
+    """Run rule-only scenarios against throwaway stores; never dispatch."""
+    now = time.time() if now is None else now
     results = []
     with tempfile.TemporaryDirectory(prefix='code-loop-operator-drill-') as home:
-        db = store.open_store(home)
-        try:
-            cfg = config.load_operator_config({'operator': {'enabled': True}})
-            for scenario in SCENARIOS:
-                alert = {'rule': scenario['rule'], 'key': scenario['key'],
-                         'org_repo': 'drill__isolated', 'severity': 'high'}
-                decision = ingest.ingest_alerts(db, cfg, [alert], home=home)[0]
-                passed = decision['decision'] == scenario['expected']
+        cfg = config.load_operator_config({'operator': {'enabled': True}})
+        allowed = set(cfg['maintenance_actions']) | set(face.OPERATOR_VERBS)
+        for scenario in SCENARIOS:
+            facts = scenario['facts']
+            scenario_facts = dict(facts)
+            if 'last_ok_collect_age_seconds' in facts:
+                scenario_facts['last_ok_collect_at'] = (
+                    now - facts['last_ok_collect_age_seconds'])
+            scenario_home = Path(home) / scenario['name']
+            scenario_home.mkdir()
+            dashboard = dash_store.connect(scenario_home / 'dashboard.sqlite')
+            operator = store.open_store(scenario_home)
+            try:
+                _seed_dashboard_facts(dashboard, scenario_facts, now)
+                signals = detect_signals(dashboard, scenario_facts, now)
+                decisions = ingest.ingest_alerts(
+                    operator, cfg, signals, now=now, home=scenario_home)
+                signal = signals[0] if signals else None
+                decision = decisions[0] if decisions else None
+                diagnosis = _diagnose(signal, decision, scenario_facts, now)
+                actions = _plan_actions(diagnosis, allowed)
+                intents = _record_intents(actions, allowed)
+                checks = _assertions(scenario['name'], signals, decisions,
+                                     diagnosis, actions, intents, allowed)
                 results.append({
-                    'scenario': scenario['name'], 'input': alert,
-                    'signals': [decision],
-                    'diagnosis': decision.get('reason') or decision['decision'],
-                    'proposed_actions': [scenario['action']],
-                    'assertions': {'expected_decision': scenario['expected'],
-                                   'passed': passed},
+                    'scenario': scenario['name'], 'input': facts,
+                    'signals': signals, 'gate_decision': (decision or {}).get('decision'),
+                    'gate_decisions': decisions,
+                    'diagnosis': diagnosis, 'proposed_actions': actions,
+                    'action_intents': intents, 'assertions': checks,
                 })
-        finally:
-            db.db.close()
-    return {'mode': 'isolated-dry-run', 'model_calls': 0,
-            'production_actions': 0, 'passed': all(
-                r['assertions']['passed'] for r in results), 'scenarios': results}
+            finally:
+                dashboard.close()
+                operator.db.close()
+    return {
+        'mode': 'rule-only',
+        'coverage': {
+            'signal_detection': 'dashboard health alert rules plus model sensor fact',
+            'signal_gate': 'production operator ingest gate',
+            'diagnosis': 'deterministic rules over observed signals and scenario facts',
+            'action_planning': 'production Operator/worker action allowlists',
+            'action_execution': 'intent recording only',
+        },
+        'model_calls': 0, 'production_actions': 0,
+        'passed': all(result['assertions']['passed'] for result in results),
+        'scenarios': results,
+    }

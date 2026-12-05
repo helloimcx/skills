@@ -1,9 +1,15 @@
 # handler 处置台账
 
-## 快照表（2026-11-10，全量 Open Issues）
+## 快照表（2026-12-06，全量 Open Issues）
 
 | # | 标题 | 状态 | 理由 |
 |---|------|------|------|
+| 63 | [❓needs-human] agentdock PR #306 被基线沙箱 public-egress 卡死 — 本机 HTTPS 到 1.1.1.1 超时（非 PR 缺陷） | OPEN | 等待后续 Handler 轮 |
+| 62 | [❓needs-human] outbox 3cb00a SENDING 未决：review:32 的 Changes requested 评论未发布，需人工 reconcile | OPEN | 等待后续 Handler 轮 |
+| 61 | [❓needs-human] agentdock 采集快照 6.4 天无法完成 → CP sync_error 常驻使 claim 全量 500，项目 loop 零执行 | OPEN | 等待后续 Handler 轮 |
+| 60 | [❓needs-human] [code-loop][P2] dashboard 判词解析把 READY_FOR_MERGE 评论误判为 Blocked（子串命中标识符 ButlerBlockedReason）— 假 pr_blocked 告警空耗 Operator 轮次 | OPEN | 等待后续 Handler 轮 |
+| 59 | [❓needs-human] [code-loop][Handler] 分片 PR 的 repair 轮同因 BLOCKED 空转 — handler.md §5 强制 Fixes #N 与部分交付用 Refs 冲突（PR #285 停滞 7 天） | OPEN | 等待后续 Handler 轮 |
+| 55 | [❓needs-human] Operator 并发槽 limit=3 静默丢弃超额告警（TypeError → item CANCELLED），已丢过 120.4h 的 collect 告警 | OPEN | 等待后续 Handler 轮 |
 | 52 | [code-loop][P1] 设计 PR repair 运行进程的生命周期与安全恢复 | OPEN | 等待后续 Handler 轮 |
 | 51 | [code-loop] 提升交付效率与成效可观测性：工作总览 | OPEN | 等待后续 Handler 轮 |
 | 50 | [code-loop][P2] 区分可执行开发队列与候选想法并展示积压口径 | OPEN | 等待后续 Handler 轮 |
@@ -21,7 +27,7 @@
 | 29 | [❓needs-human] [code-loop][Operator] discover 定时循环因 Codex 用量额度超限失败，两个项目 discover 已停滞约 42 小时 | OPEN | 等待后续 Handler 轮 |
 | 27 | [vibe-coding][P2] 按项目实际能力约束架构文档同步与 lint:arch 门禁 | OPEN | 等待后续 Handler 轮 |
 | 21 | [code-loop][Operator] 增加模型可用性、调用预算与显式备选模型策略 | OPEN | 等待后续 Handler 轮 |
-| 20 | [code-loop][Operator] 增加隔离演练模式，验证异常发现、诊断与拟执行动作 | OPEN | 等待后续 Handler 轮 |
+| 20 | [code-loop][Operator] 增加隔离演练模式，验证异常发现、诊断与拟执行动作 | OPEN | PR #54 已补检测/诊断/动作断言，等待验证与审查 |
 | 19 | [code-loop][Operator] 增加同类故障聚合、Issue 复用与历史处置经验查询 | OPEN | 等待后续 Handler 轮 |
 | 18 | [code-loop][Operator] 增加事故时间线与回放视图，串联信号、诊断、动作和恢复 | OPEN | 等待后续 Handler 轮 |
 | 17 | [code-loop][Operator] 增加“为什么没动”解释器，定位 Issue、PR 与 Worker 阻塞原因 | OPEN | 等待后续 Handler 轮 |
@@ -32,6 +38,9 @@
 | 12 | [code-loop][Operator] 修复等待队列事件被取走后未处理，导致自动巡检信号丢失 | OPEN | 等待后续 Handler 轮 |
 
 ## 轮次日志
+
+- 2026-12-06 / 处理 repair:54（PR #54，关联 Issue #20）：用隔离场景事实验证 dashboard 信号规则与 Operator gate；增加诊断、动作 allowlist、intent recorder 及错误信号/诊断/动作的失败断言。
+
 
 - 2026-11-10 / 处理 Issue #20：新增 Operator 隔离演练 CLI，使用临时存储通过正式信号门并校验三个内置场景；等待发布结果。
 - 2026-10-26 / 处理 Issue #26：更新 Reviewer 与运行时契约并增加回归测试；PR 发布后刷新台账状态。
