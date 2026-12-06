@@ -27,7 +27,7 @@
 | 29 | [❓needs-human] [code-loop][Operator] discover 定时循环因 Codex 用量额度超限失败，两个项目 discover 已停滞约 42 小时 | OPEN | 等待后续 Handler 轮 |
 | 27 | [vibe-coding][P2] 按项目实际能力约束架构文档同步与 lint:arch 门禁 | OPEN | 等待后续 Handler 轮 |
 | 21 | [code-loop][Operator] 增加模型可用性、调用预算与显式备选模型策略 | OPEN | 等待后续 Handler 轮 |
-| 20 | [code-loop][Operator] 增加隔离演练模式，验证异常发现、诊断与拟执行动作 | OPEN | PR #54 已补检测/诊断/动作断言，等待验证与审查 |
+| 20 | [code-loop][Operator] 增加隔离演练模式，验证异常发现、诊断与拟执行动作 | OPEN | PR #54 已同步当前 main，等待 Reviewer 复审与合并 |
 | 19 | [code-loop][Operator] 增加同类故障聚合、Issue 复用与历史处置经验查询 | OPEN | 等待后续 Handler 轮 |
 | 18 | [code-loop][Operator] 增加事故时间线与回放视图，串联信号、诊断、动作和恢复 | OPEN | 等待后续 Handler 轮 |
 | 17 | [code-loop][Operator] 增加“为什么没动”解释器，定位 Issue、PR 与 Worker 阻塞原因 | OPEN | 等待后续 Handler 轮 |
@@ -48,3 +48,4 @@
 - 2026-10-31 / 处理 repair:37（PR #37，关联 Issue #25）：合并最新 main 并解决台账 add/add 冲突，保留每个 Open Issue 的独立行。
 - 2026-11-01 / 处理 repair:38（PR #38）：响应 reviewer 对 Clash / Tailscale 文档与修复脚本的变更请求；PR #38 等待发布结果。
 - 2026-11-02 / 处理 repair:38（PR #38）：保留 TLS 校验并将固定站点探测改为非判定性示例，显示 HTTP 状态和传输错误。
+- 2026-12-06 / 处理 repair:53（PR #53，关联 Issue #47）：修正 OpenCode 按调用 ID 保留失败终态，并将 child session ID 限定为 output/metadata 字段；补充回归测试。

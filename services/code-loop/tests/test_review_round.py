@@ -357,7 +357,7 @@ class RemoteCoordinatorLoopTests(unittest.TestCase):
         worker = self.worker()
         claim = review_round.RemoteCoordinator(worker, loop='handler').claim(88)
         self.assertEqual('exec-9', claim['id'])
-        method, path, body = worker.client.calls[0]
+        method, path, body = worker.client.calls[1]
         self.assertEqual(('handler', 'repair:88', 300),
                          (body['worker'], body['item'], body['ttl']))
 
@@ -419,7 +419,8 @@ class RemoteCoordinatorTests(unittest.TestCase):
         coordinator = review_round.RemoteCoordinator(worker)
         claim = coordinator.claim(88)
         self.assertEqual('exec-9', claim['id'])
-        method, path, body = client.calls[0]
+        self.assertEqual(('GET', '/api/projects/a__b/status'), client.calls[0][:2])
+        method, path, body = client.calls[1]
         self.assertEqual(('POST', '/api/projects/a__b/claim/replayable'), (method, path))
         self.assertRegex(body['request_id'], r'^[0-9a-f]{32}$')
         self.assertEqual(('reviewer', 'reviewer', 'review:88', 300),

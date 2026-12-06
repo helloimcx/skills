@@ -184,18 +184,99 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual([execution['id']],
                          [row['id'] for row in worker.executions('discover')])
 
+    def test_pending_refresh_outlasting_old_retry_budget_claims_once(self):
+        from unittest.mock import Mock, patch
+
+        worker = self.worker()
+        client = Mock()
+        client.endpoint.side_effect = lambda verb: verb
+        worker.client = client
+        elapsed = [0.0]
+
+        def call(method, path, body=None):
+            if path == 'status':
+                return {'snapshot_fresh': False}
+            if path == 'sync/start':
+                return {'job_id': 'same-job', 'state': 'RUNNING'}
+            if path == 'sync/status?job_id=same-job':
+                state = 'RUNNING' if elapsed[0] < 180 else 'SUCCEEDED'
+                return {'job_id': 'same-job', 'state': state, 'result': {}}
+            if path == 'claim/replayable':
+                if elapsed[0] < 180:
+                    raise ValueError('SNAPSHOT_UNKNOWN_OR_STALE: retry after background refresh')
+                return {'execution': {'id': 'only-one'}}
+            self.fail((method, path, body))
+
+        client.call.side_effect = call
+        with patch('codeloop.cp.worker.time.monotonic', side_effect=lambda: elapsed[0]), \
+             patch('codeloop.cp.worker.time.sleep',
+                   side_effect=lambda n: elapsed.__setitem__(0, elapsed[0] + n)):
+            self.assertEqual(worker.claim('handler'), {'id': 'only-one'})
+        claims = [c for c in client.call.call_args_list if c.args[1] == 'claim/replayable']
+        self.assertEqual(len(claims), 1)
+        self.assertRegex(claims[0].args[2]['request_id'], r'^[0-9a-f]{32}$')
+        self.assertEqual(elapsed[0], 180)
+
+    def test_refresh_failure_and_timeout_do_not_claim(self):
+        from unittest.mock import Mock, patch
+        from codeloop.cp.worker import SyncPending
+
+        for state in ('FAILED', 'RUNNING'):
+            with self.subTest(state=state):
+                worker = self.worker()
+                client = Mock()
+                client.endpoint.side_effect = lambda verb: verb
+                worker.client = client
+                client.call.side_effect = [
+                    {'snapshot_fresh': False},
+                    {'job_id': 'refresh-1', 'state': state, 'error': 'provider failed'},
+                ]
+                with patch('codeloop.cp.worker.time.monotonic', side_effect=[0, 301]):
+                    if state == 'FAILED':
+                        with self.assertRaisesRegex(ValueError, 'SYNC_FAILED: provider failed'):
+                            worker.claim('handler')
+                    else:
+                        with self.assertRaises(SyncPending) as pending:
+                            worker.claim('handler')
+                        self.assertEqual(pending.exception.job_id, 'refresh-1')
+                self.assertEqual([c.args[1] for c in client.call.call_args_list],
+                                 ['status', 'sync/start'])
+
+    def test_snapshot_expiring_after_status_replays_same_request(self):
+        from unittest.mock import Mock, patch
+
+        worker = self.worker()
+        client = Mock()
+        client.endpoint.side_effect = lambda verb: verb
+        worker.client = client
+        client.call.side_effect = [
+            {'snapshot_fresh': True},
+            ValueError('SNAPSHOT_UNKNOWN_OR_STALE: retry after background refresh'),
+            {'job_id': 'refresh-2', 'state': 'SUCCEEDED', 'result': {}},
+            {'execution': {'id': 'only-one'}},
+        ]
+        with patch('codeloop.cp.worker.time.sleep'):
+            self.assertEqual(worker.claim('handler'), {'id': 'only-one'})
+        calls = client.call.call_args_list
+        self.assertEqual([c.args[1] for c in calls],
+                         ['status', 'claim/replayable', 'sync/start', 'claim/replayable'])
+        self.assertEqual(calls[1].args[2], calls[3].args[2])
+
     def test_real_cli_claim_recovers_a_cold_snapshot(self):
-        self.worker()  # Write a disposable worker config for this subprocess.
+        worker = self.worker()  # Write a disposable config for this subprocess.
+        self.platform.data['issues'] = [self.issue()]
+        self.assertFalse(worker.status()['snapshot_fresh'])
         script = Path(__file__).resolve().parents[1] / 'scripts' / 'control_plane.py'
         env = dict(os.environ, CODE_LOOP_HOME=str(self.root / 'worker-home'),
                    CODE_LOOP_CP_TOKEN=self.raw_token)
         cli = subprocess.run(
-            [sys.executable, str(script), 'claim', '--loop', 'discover', '--worker', 'smoke'],
+            [sys.executable, str(script), 'claim', '--loop', 'handler', '--worker', 'smoke'],
             cwd=self.repo, env=env, capture_output=True, text=True, timeout=12)
         self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
         execution = json.loads(cli.stdout)['result']
         self.assertEqual(execution['worker'], 'dev-b/smoke')
-        self.assertEqual(len(self.worker().executions('discover')), 1)
+        self.assertEqual(len(worker.executions('handler')), 1)
+        self.assertTrue(worker.status()['snapshot_fresh'])
 
     def test_real_cli_can_start_and_resume_wait_after_a_slow_sync(self):
         self.worker()
