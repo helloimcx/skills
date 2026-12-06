@@ -1,6 +1,6 @@
 # handler 处置台账
 
-## 快照表（2026-12-06，全量 Open Issues）
+## 快照表（2026-12-07，全量 Open Issues）
 
 | # | 标题 | 状态 | 理由 |
 |---|------|------|------|
@@ -22,7 +22,6 @@
 | 43 | [code-loop][P1] 建立按项目可追溯的成效统计与产出归因数据接口 | OPEN | 等待后续 Handler 轮 |
 | 42 | [code-loop][P1] 为执行与调度建立可追溯的生命周期和结果事件 | OPEN | 等待后续 Handler 轮 |
 | 41 | [❓needs-human] loop_stall 默认阈值 7.5h 与每日自动化节奏不匹配 — handler/discover 每日误报并空耗 Operator 轮次 | OPEN | 等待后续 Handler 轮 |
-| 39 | [❓needs-human] collect_stale 每 75 分钟周期性复现 — 缺少周期采集调度，Operator 只能反复 collect_refresh | OPEN | 等待后续 Handler 轮 |
 | 30 | [❓needs-human] [code-loop][Operator] 报告无法终态化，actions 校验回归导致 Operator 轮永久 RUNNING | OPEN | 等待后续 Handler 轮 |
 | 29 | [❓needs-human] [code-loop][Operator] discover 定时循环因 Codex 用量额度超限失败，两个项目 discover 已停滞约 42 小时 | OPEN | 等待后续 Handler 轮 |
 | 27 | [vibe-coding][P2] 按项目实际能力约束架构文档同步与 lint:arch 门禁 | OPEN | 等待后续 Handler 轮 |
@@ -44,4 +43,6 @@
 - 2026-10-31 / 处理 repair:37（PR #37，关联 Issue #25）：合并最新 main 并解决台账 add/add 冲突，保留每个 Open Issue 的独立行。
 - 2026-11-01 / 处理 repair:38（PR #38）：响应 reviewer 对 Clash / Tailscale 文档与修复脚本的变更请求；PR #38 等待发布结果。
 - 2026-11-02 / 处理 repair:38（PR #38）：保留 TLS 校验并将固定站点探测改为非判定性示例，显示 HTTP 状态和传输错误。
+- 2026-11-05 / 处理 repair:11：合并最新 main 并解决台账 add/add 冲突；按 GitHub Open Issues 更新快照。
 - 2026-12-06 / 处理 repair:53（PR #53，关联 Issue #47）：修正 OpenCode 按调用 ID 保留失败终态，并将 child session ID 限定为 output/metadata 字段；补充回归测试。
+- 2026-12-07 / 处理 repair:11（PR #11）：合并最新 origin/main 并协调 Dashboard 内外层采集锁；保留 timeout、result-file 与 serving precompute，定向回归 RED/GREEN。
