@@ -114,8 +114,11 @@ python scripts/control_plane.py disable
 
 **远程领取与恢复**：CP 快照过期或上次同步失败时，远程 `claim` 返回
 `SNAPSHOT_UNKNOWN_OR_STALE`，不分配租约，也不返回“空队列”。服务端按项目合并
-后台刷新请求，同步失败时退避；CLI 在当前轮有限重试。直接运行在控制面进程外的
-本地 CLI（非远程 Worker）仍保留同步刷新行为。
+后台刷新请求，同步失败时退避。新版 Worker 先读取服务器给出的 `snapshot_fresh`；
+若过期则启动或加入同一项目的同步，最多等待 300 秒，提交快照后才发起领取。
+等待耗尽会报告 `SYNC_PENDING` 和 `job_id`，同步失败会报告 `SYNC_FAILED`；
+两者均不是空队列。若状态检查后快照恰好过期，Worker 等待刷新后使用原请求 ID 重放。
+未返回 `snapshot_fresh` 的旧协调面保留原有限退避；本地 CLI（非远程 Worker）仍保留同步刷新行为。
 
 新版 Worker 在一次逻辑领取中使用同一个请求 ID。服务端在同一 SQLite 事务写入
 领取回执和执行；响应丢失后，重试只能取回同机、同参、仍待接手的执行及原策略。

@@ -1,6 +1,6 @@
 # handler 处置台账
 
-## 快照表（2026-12-06，全量 Open Issues）
+## 快照表（2026-12-07，全量 Open Issues）
 
 | # | 标题 | 状态 | 理由 |
 |---|------|------|------|
@@ -15,7 +15,6 @@
 | 50 | [code-loop][P2] 区分可执行开发队列与候选想法并展示积压口径 | OPEN | 等待后续 Handler 轮 |
 | 49 | [code-loop][P1] 增加任务依赖预检与阻塞条件恢复后的有界重试 | OPEN | 等待后续 Handler 轮 |
 | 48 | [code-loop][P1] 修复 PR repair worktree 占用后的安全恢复与重复派发 | OPEN | 等待后续 Handler 轮 |
-| 47 | [code-loop][P1] 排查并修复 Handler 原生子任务完成证据识别失败 | OPEN | 等待后续 Handler 轮 |
 | 46 | [code-loop][P1] 避免冲突资源任务同时派发并区分领取竞争与失败 | OPEN | 等待后续 Handler 轮 |
 | 45 | [code-loop][P1] 增加可影子验证的事件驱动任务调度与有界重试 | OPEN | 等待后续 Handler 轮 |
 | 44 | [code-loop][P1] 实现可追溯的成效 Dashboard 和任务链路 | OPEN | 等待后续 Handler 轮 |
@@ -46,3 +45,5 @@
 - 2026-11-02 / 处理 repair:38（PR #38）：保留 TLS 校验并将固定站点探测改为非判定性示例，显示 HTTP 状态和传输错误。
 - 2026-11-04 / 处理 repair:22（PR #22，关联 Issue #12）：合并最新 main 并解决台账 add/add 冲突，按 GitHub Open Issues 刷新快照。
 - 2026-12-06 / 处理 repair:22（PR #22，关联 Issue #12）：合并 CP 基线 21498fc，解决 test_cp_merged_ui.py 与台账冲突；按 GitHub 刷新 32 条 Open Issue 快照。
+- 2026-12-06 / 处理 repair:53（PR #53，关联 Issue #47）：修正 OpenCode 按调用 ID 保留失败终态，并将 child session ID 限定为 output/metadata 字段；补充回归测试。
+- 2026-12-07 / 处理 repair:22（PR #22，关联 Issue #12）：合并 CP 基线 97d9b98，刷新 GitHub 当前 31 条 Open Issue 快照；修复本地/远端台账冲突。
