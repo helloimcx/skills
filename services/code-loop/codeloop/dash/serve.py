@@ -87,6 +87,23 @@ def _items(db):
     return {'issues': issues, 'prs': prs}
 
 
+def _delivery_state(execution, delivered_actions):
+    try:
+        report = json.loads(execution.get('result') or 'null')
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(report, dict) or execution['state'] != 'SUCCEEDED':
+        return None
+    if report.get('waiting_on'):
+        return 'WAITING'
+    if str(report.get('decision') or '').upper() == 'BLOCKED':
+        return 'BLOCKED'
+    action = report.get('action')
+    if action in ('create_pr', 'edit_pr') and action in delivered_actions:
+        return 'PR_CREATED' if action == 'create_pr' else 'PR_UPDATED'
+    return 'REPORT_RECORDED'
+
+
 def _runtime(db, org_repo):
     projects = {r['org_repo']: r['id'] for r in db.execute('SELECT id, org_repo FROM projects')}
     pid = projects.get(org_repo)
@@ -95,9 +112,25 @@ def _runtime(db, org_repo):
     tables = ('work_items', 'executions', 'leases', 'outbox', 'cp_events')
     data = {}
     for table in tables:
+        order = 'created_at DESC, id DESC' if table == 'executions' else 'id DESC'
         rows = [dict(r) for r in db.execute(
-            'SELECT * FROM %s WHERE project_id=? ORDER BY id DESC LIMIT 200' % table, (pid,))]
+            'SELECT * FROM %s WHERE project_id=? ORDER BY %s LIMIT 200' % (table, order), (pid,))]
         data[table] = rows
+    executions = {e['cp_id']: e for e in data['executions']}
+    delivered = {}
+    for row in db.execute("""SELECT execution_cp_id, action, receipt FROM outbox
+           WHERE project_id=? AND state='SENT' AND action IN ('create_pr','edit_pr')
+           AND receipt IS NOT NULL""", (pid,)):
+        if row['execution_cp_id'] not in executions:
+            continue
+        try:
+            receipt = json.loads(row['receipt'])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(receipt, dict) and type(receipt.get('number')) is int and receipt['number'] > 0:
+            delivered.setdefault(row['execution_cp_id'], set()).add(row['action'])
+    for eid, execution in executions.items():
+        execution['delivery_state'] = _delivery_state(execution, delivered.get(eid, set()))
     return data
 
 

@@ -454,6 +454,26 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(['SENDING'], [o['state'] for o in data['outbox']])
         self.assertEqual(404, self.get('/api/runtime')[0])
 
+    def test_runtime_separates_report_and_pr_receipt(self):
+        pid = self.db.execute("SELECT id FROM projects WHERE org_repo='a__b'").fetchone()[0]
+        rows = [
+            {'id': 'wait', 'state': 'SUCCEEDED', 'result': {'decision': 'BLOCKED', 'waiting_on': [{'kind': 'base_file'}]}},
+            {'id': 'legacy', 'state': 'SUCCEEDED', 'result': {'decision': 'BLOCKED'}},
+            {'id': 'pending', 'state': 'SUCCEEDED', 'result': {'decision': 'APPROVE', 'action': 'create_pr'}},
+            {'id': 'new', 'state': 'SUCCEEDED', 'result': {'decision': 'APPROVE', 'action': 'create_pr'}},
+            {'id': 'edit', 'state': 'SUCCEEDED', 'result': {'decision': 'APPROVE', 'action': 'edit_pr'}},
+        ]
+        store.replace_runtime(self.db, pid, {'executions': rows, 'outbox': [
+            {'id': 'out-pending', 'execution_id': 'pending', 'state': 'SENDING', 'action': 'create_pr'},
+            {'id': 'out-new', 'execution_id': 'new', 'state': 'SENT', 'action': 'create_pr', 'receipt': {'number': 9}},
+            {'id': 'out-edit', 'execution_id': 'edit', 'state': 'SENT', 'action': 'edit_pr', 'receipt': {'number': 8}},
+        ]})
+        actual = self.json('/api/runtime?project=a__b')['executions']
+        self.assertEqual({e['cp_id']: e['delivery_state'] for e in actual}, {
+            'wait': 'WAITING', 'legacy': 'BLOCKED', 'pending': 'REPORT_RECORDED',
+            'new': 'PR_CREATED', 'edit': 'PR_UPDATED',
+        })
+
     def test_unknown_route_and_method(self):
         self.assertEqual(404, self.get('/api/nope')[0])
         self.assertEqual(404, self.get('/api/overview', method='POST')[0])

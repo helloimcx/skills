@@ -67,6 +67,8 @@ const ZH_MAP = {
   'open': '开放', 'closed': '已关闭',
   'SUCCEEDED': '成功', 'RUNNING': '运行中', 'CANCELLED': '已取消',
   'FAILED': '失败', 'BLOCKED': '阻塞', 'PENDING': '待处理',
+  'WAITING': '等待前置条件', 'PR_CREATED': '新 PR 已发布',
+  'PR_UPDATED': '已有 PR 已更新', 'REPORT_RECORDED': '报告已记录',
   'SENT': '已发送', 'SENDING': '发送中', 'UNKNOWN': '状态未知',
   'enabled': '已启用', 'disabled': '已停用',
   'lease_expired': '租约过期', 'outbox': 'outbox 未决', 'pr': '评审阻塞'};
@@ -1140,10 +1142,22 @@ function renderLoops(){
       rt.outbox.map(o => [esc(o.action), outboxTarget(o) + jsonNote(o.receipt, ['title', 'body']),
         zhChip(o.state==='SENT'?'ok':(o.state==='SENDING'||o.state==='UNKNOWN'?'err':'mut'), o.state),
         o.receipt ? `<details class="fold"><summary>原始 JSON</summary><pre>${esc(trunc(o.receipt, 2000))}</pre></details>` : '<span class="mut">—</span>'])) +
-    '<h2 class="section">最近执行</h2>' + table(['Worker','状态','分支','创建','结果'],
-      rt.executions.slice(0,20).map(e => [esc(e.worker), execChip(e.state),
-        esc(e.branch||'—'), fmtCell(e.created_at),
-        jsonNote(e.result, ['decision', 'action', 'summary', 'state'])])) +
+    '<h2 class="section">最近执行</h2>' + table(['Worker','运行','交付','分支','创建','结果'],
+      rt.executions.slice(0,20).map(e => {
+        const d = e.delivery_state;
+        const cls = ['WAITING','BLOCKED'].includes(d) ? 'warn'
+          : ['PR_CREATED','PR_UPDATED'].includes(d) ? 'ok' : 'mut';
+        let delivery = zhChip(cls, d);
+        if (d === 'WAITING'){
+          let conditions = [];
+          try { conditions = JSON.parse(e.result).waiting_on || []; } catch {}
+          if (conditions.some(c => c.kind === 'prototype_approval')) delivery += ' <span class="chip warn">等原型确认</span>';
+          if (conditions.some(c => c.kind === 'base_file')) delivery += ' <span class="chip warn">等依赖入主分支</span>';
+        }
+        return [esc(e.worker), execChip(e.state), delivery,
+          esc(e.branch||'—'), fmtCell(e.created_at),
+          jsonNote(e.result, ['decision', 'action', 'summary', 'state'])];
+      })) +
     '<h2 class="section">Work Items</h2>' + table(['Kind','状态','Key','创建'],
       rt.work_items.slice(0,20).map(w => [esc(w.kind),
         zhChip(w.state==='RUNNING'?'acc':'mut', w.state||'—'),
