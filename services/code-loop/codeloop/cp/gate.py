@@ -14,6 +14,7 @@ import json
 import re
 import time
 
+from . import handler_wait
 from .runtime import validate_worktree
 
 
@@ -384,7 +385,7 @@ def _require_green_evidence(service, e, context):
 
 # -- report-side validation (kept here so Service.report stays orchestration)
 
-_REPORT_FIELDS = {'decision', 'reviewer', 'summary', 'action', 'payload', 'actions', 'coverage', 'gate'}
+_REPORT_FIELDS = {'decision', 'reviewer', 'summary', 'action', 'payload', 'actions', 'coverage', 'gate', 'waiting_on'}
 _EXPECTED_DECISIONS = {
     'discover': ('CONFIRMED', 'REJECTED', 'NEEDS_MORE_EVIDENCE'),
     'handler': ('APPROVE', 'REQUEST_CHANGES', 'BLOCKED', 'RESOLVED'),
@@ -531,6 +532,13 @@ def validate_report(service, e, item, payload, eid, result):
     _require_independent_reviewer(service, e, item, payload, result)
     if result['decision'] not in _EXPECTED_DECISIONS[item['kind']]:
         raise ValueError('INVALID_DECISION')
+    handler_wait.validate(result, item, payload, e)
+    if any(c['kind'] == 'prototype_approval' for c in result.get('waiting_on', [])):
+        proofs = service.store.evidence(eid, 'verification')
+        proof = json.loads(proofs[-1]['payload']) if proofs else {}
+        if (not proof.get('passed') or proof.get('head') != e['head']
+                or proof.get('input_version') != e['item_version']):
+            raise ValueError('WAIT_PROTOTYPE_VERIFICATION_REQUIRED')
     _validate_coverage_field(item, result)
     _validate_blocked_visibility(item, payload, result)
     _validate_review_comment_required(service, item, payload, result)
