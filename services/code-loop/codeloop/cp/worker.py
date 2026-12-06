@@ -11,6 +11,8 @@ checks with the same rules.
 from __future__ import annotations
 
 import json
+import time
+from uuid import uuid4
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -20,6 +22,13 @@ from .runtime import git, resolve_verification, run_checks, run_gate_commands, v
 # Policy keys the worker applies locally; everything else stays server-side.
 _APPLICABLE_POLICY = ('base', 'branch_prefixes', 'verification', 'verification_fast',
                       'required_checks', 'lease_seconds')
+_CLAIM_SYNC_WAIT_SECONDS = 300
+
+
+class SyncPending(ValueError):
+    def __init__(self, job_id):
+        super().__init__('Sync is still running; check with sync-status --job ' + job_id)
+        self.job_id = job_id
 
 
 class WorkerService:
@@ -84,8 +93,31 @@ class WorkerService:
         return dict(self.cfg, **{k: frozen[k] for k in _APPLICABLE_POLICY if k in frozen})
 
     # -- coordination (server-side) ----------------------------------------
-    def sync(self):
-        return self.client.call('POST', self.client.endpoint('sync'), {}) or {}
+    def sync(self, wait_seconds=120):
+        try:
+            job = self.client.call('POST', self.client.endpoint('sync/start'), {})
+        except ValueError as exc:
+            if wait_seconds != 0 and str(exc) == 'CP_SERVER_REJECTED: 404 NOT_FOUND':
+                return self.client.call('POST', self.client.endpoint('sync'), {}) or {}
+            raise
+        if wait_seconds == 0:
+            return job
+        deadline = time.monotonic() + wait_seconds
+        while job['state'] == 'RUNNING':
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SyncPending(job['job_id'])
+            time.sleep(min(0.75, remaining))
+            job = self.sync_status(job['job_id'])
+        if job['state'] == 'SUCCEEDED':
+            return job['result']
+        if job['state'] == 'FAILED':
+            raise ValueError('SYNC_FAILED: ' + job['error'])
+        raise ValueError('SYNC_JOB_INVALID: unknown job state')
+
+    def sync_status(self, job_id):
+        return self.client.call('GET', self.client.endpoint('sync/status')
+                                + '?' + urlencode({'job_id': job_id}))
 
     def claim(self, loop, worker=None, item_id=None, ttl=None):
         return self.claim_raw(loop, worker, item_id, ttl=ttl).get('execution')
@@ -99,13 +131,53 @@ class WorkerService:
         body = {'loop': loop, 'worker': worker, 'item': item_id}
         if ttl is not None:
             body['ttl'] = ttl
-        result = self.client.call('POST', self.client.endpoint('claim'), body)
+        # Until the coordinator reports a committed snapshot, do not spend
+        # the logical claim or allocate a lease. Missing field = older server.
+        freshness = self.status().get('snapshot_fresh')
+        if freshness is False:
+            self.sync(wait_seconds=_CLAIM_SYNC_WAIT_SECONDS)
+        result = self._request_claim(body, freshness=freshness)
         if result.get('policy'):
             self._apply_policy(result['policy'])
             self._save_policy_cache(result['policy'])
         if result.get('policy'):
             self._freeze_policy(result.get('execution'), result['policy'])
         return result
+
+    def _request_claim(self, body, freshness=None):
+        # A distinct verb makes retries safe even in a mixed deployment:
+        # a legacy coordinator rejects the verb before it can claim anything.
+        payload = dict(body, request_id=uuid4().hex)
+        delays = ((0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 8.0, 8.0, 8.0)
+                  if freshness is None else (0.0, 0.5, 0.5))
+        transport_retried = False
+        refreshed = freshness is False
+        for attempt, delay in enumerate(delays):
+            if delay:
+                time.sleep(delay)
+            try:
+                return self.client.call('POST', self.client.endpoint('claim/replayable'), payload)
+            except ValueError as exc:
+                message = str(exc)
+                if attempt == 0 and message == 'CP_SERVER_REJECTED: 404 NOT_FOUND':
+                    # Only a definitive unsupported-route reply permits the
+                    # old, non-idempotent verb. It is attempted exactly once.
+                    return self.client.call('POST', self.client.endpoint('claim'), body)
+                if attempt == len(delays) - 1:
+                    raise
+                if message.startswith('SNAPSHOT_UNKNOWN_OR_STALE:'):
+                    if freshness is not None:
+                        if refreshed:
+                            raise
+                        # A snapshot may expire between status and claim.
+                        # The server rejected before leasing; replay the same ID.
+                        self.sync(wait_seconds=_CLAIM_SYNC_WAIT_SECONDS)
+                        refreshed = True
+                    continue
+                if transport_retried or not message.startswith((
+                        'CP_SERVER_UNREACHABLE:', 'CP_SERVER_INVALID_RESPONSE:')):
+                    raise
+                transport_retried = True
 
     def status(self):
         return self.client.call('GET', self.client.endpoint('status'))

@@ -103,13 +103,12 @@ Skill 的 `scripts/` 目录提供路径稳定的委托 CLI 入口（自动路由
    python scripts/control_plane.py claim --loop handler
    ```
 2. **分支与 Worktree**：基于主分支创建 `fix/...` 或 `feature/...` 分支并在新 worktree 中绑定。
-3. **TDD 实现与验证**：编写测试（RED）→ 编写实现（GREEN）→ 门禁校验：
+3. **TDD 实现与验证**：编写测试（RED）→ 编写实现（GREEN）→ 本地提交 → 门禁校验：
    ```bash
    python scripts/control_plane.py verify --execution <ID> --token <TOKEN>
    ```
-4. **推送与 PR**：推送远端分支并创建 Pull Request（正文含 `Fixes #<ISSUE>`）。
-5. **维护反坍缩台账**：更新 `.agents/loops/state/handler-issues.md`，执行 `python scripts/check_ledger.py` 确保每一条 Open Issue 独立占有一行，严禁合并为批量行。
-6. **报告与发布**：调用 `report` 与 `publish`。
+4. **维护反坍缩台账**：更新 `.agents/loops/state/handler-issues.md`，执行 `python scripts/check_ledger.py` 确保每一条 Open Issue 独立占有一行，严禁合并为批量行。
+5. **报告与发布**：`verify → report → publish`。新 PR 报 `create_pr`，已有 PR 报 `edit_pr`。只有 CP `publish` 可以推送和创建/更新 PR；不要自己提前推送或编辑。
 
 ### C. Discover 轮（问题发现、Issue 创建与就绪编排）
 > 详见 [references/discover.md](references/discover.md)

@@ -112,6 +112,30 @@ python scripts/control_plane.py enable
 python scripts/control_plane.py disable
 ```
 
+**远程领取与恢复**：CP 快照过期或上次同步失败时，远程 `claim` 返回
+`SNAPSHOT_UNKNOWN_OR_STALE`，不分配租约，也不返回“空队列”。服务端按项目合并
+后台刷新请求，同步失败时退避。新版 Worker 先读取服务器给出的 `snapshot_fresh`；
+若过期则启动或加入同一项目的同步，最多等待 300 秒，提交快照后才发起领取。
+等待耗尽会报告 `SYNC_PENDING` 和 `job_id`，同步失败会报告 `SYNC_FAILED`；
+两者均不是空队列。若状态检查后快照恰好过期，Worker 等待刷新后使用原请求 ID 重放。
+未返回 `snapshot_fresh` 的旧协调面保留原有限退避；本地 CLI（非远程 Worker）仍保留同步刷新行为。
+
+新版 Worker 在一次逻辑领取中使用同一个请求 ID。服务端在同一 SQLite 事务写入
+领取回执和执行；响应丢失后，重试只能取回同机、同参、仍待接手的执行及原策略。
+已绑定、已上报、已过期或终态的执行不会通过同一个请求 ID 再被领取。新 Worker
+仅在服务端明确不支持新入口时降级到旧入口，旧入口不重试不确定的写操作。
+清洁出站状态的过期执行由现有租约规则回收；有未决发布回执的执行不自动重领。
+
+**远程显式同步**：`sync` 先启动或加入该项目的后台同步，默认轮询最多 120 秒，
+只有已提交完整快照才返回成功。预算耗尽时退出码为 2，回传 `SYNC_PENDING` 和
+`job_id`，后台继续；用 `sync-status --job <ID>` 查询同一轮。用
+`sync --wait-seconds 0` 可立即拿到状态和任务 ID。任务状态为 `RUNNING`、
+`SUCCEEDED` 或 `FAILED`；任务不是跨重启的持久记录，重启后以项目同步台账为准。
+权限仍由本机注册和项目授权决定。GitHub GET 遇瞬时网络错误或部分服务端错误
+最多重试两次；写请求、认证错误、404 和明确限速均不自动重试。
+
+
+
 普通 report 继续使用单个 `action` / `payload`。Discover 批量建单时改用
 `actions: [{"action":"create_issue","payload":{"title":"…","body":"…"}}]`，
 不可同时传入两种格式；actions 必须非空，CP 按请求总大小与单项字段长度校验，逐条写入 outbox，只有全部收到回执后 execution 才成功。未设置 `max_parallel` 时不同资源的工作项不受数量上限限制；可设置正整数作为每种循环的并发上限。相同 Issue、PR、分支和显式重叠路径仍互斥。

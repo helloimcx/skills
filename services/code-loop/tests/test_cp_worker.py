@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -158,6 +159,164 @@ class WorkerTests(unittest.TestCase):
         return {'number': 1, 'state': 'open', 'title': '[Content] bug', 'body': 'evidence',
                 'labels': [], 'comments': []}
 
+    def test_claim_retries_after_http_response_is_lost(self):
+        from unittest.mock import patch
+
+        worker = self.worker()
+        worker.sync()
+        handler = self.httpd.RequestHandlerClass
+        send = handler._send
+        lost = []
+
+        def drop_first_claim(request, status, envelope):
+            if (request.path.endswith('/claim/replayable') and not lost
+                    and envelope.get('ok') and envelope['result'].get('execution')):
+                lost.append(envelope['result']['execution'])
+                request.close_connection = True
+                return
+            send(request, status, envelope)
+
+        with patch.object(handler, '_send', drop_first_claim):
+            execution = worker.claim('discover', 'response-loss')
+        self.assertEqual(len(lost), 1)
+        self.assertEqual((lost[0]['id'], lost[0]['token']),
+                         (execution['id'], execution['token']))
+        self.assertEqual([execution['id']],
+                         [row['id'] for row in worker.executions('discover')])
+
+    def test_pending_refresh_outlasting_old_retry_budget_claims_once(self):
+        from unittest.mock import Mock, patch
+
+        worker = self.worker()
+        client = Mock()
+        client.endpoint.side_effect = lambda verb: verb
+        worker.client = client
+        elapsed = [0.0]
+
+        def call(method, path, body=None):
+            if path == 'status':
+                return {'snapshot_fresh': False}
+            if path == 'sync/start':
+                return {'job_id': 'same-job', 'state': 'RUNNING'}
+            if path == 'sync/status?job_id=same-job':
+                state = 'RUNNING' if elapsed[0] < 180 else 'SUCCEEDED'
+                return {'job_id': 'same-job', 'state': state, 'result': {}}
+            if path == 'claim/replayable':
+                if elapsed[0] < 180:
+                    raise ValueError('SNAPSHOT_UNKNOWN_OR_STALE: retry after background refresh')
+                return {'execution': {'id': 'only-one'}}
+            self.fail((method, path, body))
+
+        client.call.side_effect = call
+        with patch('codeloop.cp.worker.time.monotonic', side_effect=lambda: elapsed[0]), \
+             patch('codeloop.cp.worker.time.sleep',
+                   side_effect=lambda n: elapsed.__setitem__(0, elapsed[0] + n)):
+            self.assertEqual(worker.claim('handler'), {'id': 'only-one'})
+        claims = [c for c in client.call.call_args_list if c.args[1] == 'claim/replayable']
+        self.assertEqual(len(claims), 1)
+        self.assertRegex(claims[0].args[2]['request_id'], r'^[0-9a-f]{32}$')
+        self.assertEqual(elapsed[0], 180)
+
+    def test_refresh_failure_and_timeout_do_not_claim(self):
+        from unittest.mock import Mock, patch
+        from codeloop.cp.worker import SyncPending
+
+        for state in ('FAILED', 'RUNNING'):
+            with self.subTest(state=state):
+                worker = self.worker()
+                client = Mock()
+                client.endpoint.side_effect = lambda verb: verb
+                worker.client = client
+                client.call.side_effect = [
+                    {'snapshot_fresh': False},
+                    {'job_id': 'refresh-1', 'state': state, 'error': 'provider failed'},
+                ]
+                with patch('codeloop.cp.worker.time.monotonic', side_effect=[0, 301]):
+                    if state == 'FAILED':
+                        with self.assertRaisesRegex(ValueError, 'SYNC_FAILED: provider failed'):
+                            worker.claim('handler')
+                    else:
+                        with self.assertRaises(SyncPending) as pending:
+                            worker.claim('handler')
+                        self.assertEqual(pending.exception.job_id, 'refresh-1')
+                self.assertEqual([c.args[1] for c in client.call.call_args_list],
+                                 ['status', 'sync/start'])
+
+    def test_snapshot_expiring_after_status_replays_same_request(self):
+        from unittest.mock import Mock, patch
+
+        worker = self.worker()
+        client = Mock()
+        client.endpoint.side_effect = lambda verb: verb
+        worker.client = client
+        client.call.side_effect = [
+            {'snapshot_fresh': True},
+            ValueError('SNAPSHOT_UNKNOWN_OR_STALE: retry after background refresh'),
+            {'job_id': 'refresh-2', 'state': 'SUCCEEDED', 'result': {}},
+            {'execution': {'id': 'only-one'}},
+        ]
+        with patch('codeloop.cp.worker.time.sleep'):
+            self.assertEqual(worker.claim('handler'), {'id': 'only-one'})
+        calls = client.call.call_args_list
+        self.assertEqual([c.args[1] for c in calls],
+                         ['status', 'claim/replayable', 'sync/start', 'claim/replayable'])
+        self.assertEqual(calls[1].args[2], calls[3].args[2])
+
+    def test_real_cli_claim_recovers_a_cold_snapshot(self):
+        worker = self.worker()  # Write a disposable config for this subprocess.
+        self.platform.data['issues'] = [self.issue()]
+        self.assertFalse(worker.status()['snapshot_fresh'])
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'control_plane.py'
+        env = dict(os.environ, CODE_LOOP_HOME=str(self.root / 'worker-home'),
+                   CODE_LOOP_CP_TOKEN=self.raw_token)
+        cli = subprocess.run(
+            [sys.executable, str(script), 'claim', '--loop', 'handler', '--worker', 'smoke'],
+            cwd=self.repo, env=env, capture_output=True, text=True, timeout=12)
+        self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+        execution = json.loads(cli.stdout)['result']
+        self.assertEqual(execution['worker'], 'dev-b/smoke')
+        self.assertEqual(len(worker.executions('handler')), 1)
+        self.assertTrue(worker.status()['snapshot_fresh'])
+
+    def test_real_cli_can_start_and_resume_wait_after_a_slow_sync(self):
+        self.worker()
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'control_plane.py'
+        env = dict(os.environ, CODE_LOOP_HOME=str(self.root / 'worker-home'),
+                   CODE_LOOP_CP_TOKEN=self.raw_token)
+        started, release = threading.Event(), threading.Event()
+        snapshot = self.platform.snapshot
+
+        def slow(known=None):
+            started.set()
+            if not release.wait(8):
+                raise OSError('test provider not released')
+            return snapshot(known)
+
+        self.platform.snapshot = slow
+
+        def cli(*args):
+            return subprocess.run([sys.executable, str(script), *args], cwd=self.repo,
+                                  env=env, capture_output=True, text=True, timeout=6)
+
+        try:
+            pending = cli('sync', '--wait-seconds', '1')
+            self.assertTrue(started.is_set())
+            self.assertEqual(pending.returncode, 2, pending.stdout + pending.stderr)
+            result = json.loads(pending.stdout)
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['code'], 'SYNC_PENDING')
+            job_id = result['job_id']
+            attached = json.loads(cli('sync', '--wait-seconds', '0').stdout)['result']
+            self.assertEqual(attached, {'job_id': job_id, 'state': 'RUNNING'})
+        finally:
+            release.set()
+        for _ in range(10):
+            outcome = json.loads(cli('sync-status', '--job', job_id).stdout)['result']
+            if outcome['state'] != 'RUNNING':
+                break
+        self.assertEqual(outcome['state'], 'SUCCEEDED')
+        self.assertIn('items', outcome['result'])
+
     def test_discover_lifecycle_over_http(self):
         w = self.worker()
         w.sync()
@@ -219,6 +378,38 @@ class WorkerTests(unittest.TestCase):
         # D2: publish derived the terminal state server-side.
         status = w2.status()
         self.assertEqual(status['executions'].get('SUCCEEDED'), 1)
+
+    def test_http_claim_does_not_requeue_item_removed_by_sync(self):
+        self.platform.data['issues'] = [self.issue()]
+        w = self.worker()
+        w.sync()
+        e = w.claim('handler', 'builder')
+        self.assertIsNotNone(e)
+        self.platform.data['issues'] = []
+        db = sqlite3.connect(str(self.root / 'observer.sqlite'))
+        db.execute("UPDATE meta SET value=? WHERE key='synced_at'", (json.dumps(0),))
+        db.commit()
+        db.close()
+        w.sync()
+        db = sqlite3.connect(str(self.root / 'projects/a__b/state/control-plane.sqlite'))
+        db.execute('UPDATE executions SET expires_at=? WHERE id=?', (time.time() - 1, e['id']))
+        db.commit()
+        db.close()
+        self.assertIsNone(w.claim('handler', 'next'))
+
+    def test_handler_self_report_over_http(self):
+        self.platform.data['issues'] = [self.issue()]
+        w = self.worker()
+        w.sync()
+        e = w.claim('handler', 'builder')
+        w.bind(e['id'], e['token'], str(self.wt), 'fix/mocx/bug')
+        self.assertTrue(w.verify(e['id'], e['token'])['passed'])
+        w.report(e['id'], e['token'], {'decision': 'APPROVE',
+                 'reviewer': e['worker'], 'summary': 'done', 'action': 'create_pr',
+                 'payload': {'title': 'fix', 'body': 'Closes #1\n\ndone',
+                             'head': 'fix/mocx/bug', 'base': 'main'}})
+        self.assertEqual(w.publish(e['id'], e['token'])['number'], 100)
+        self.assertEqual(w.status()['executions'].get('SUCCEEDED'), 1)
 
     def test_repo_exam_reaches_the_worker_through_the_claim(self):
         """端到端：服务端按 base_sha 读仓库考题 → policy 下发 → worker verify
@@ -306,9 +497,13 @@ class WorkerTests(unittest.TestCase):
         # PR #2 mergeable=false → PR_CONFLICT_RESOLUTION repair item; the
         # worker runs on a temp repair branch but the push must land on the
         # original PR branch (target_branch resolved server-side).
+        old_head = git(self.repo, 'rev-parse', 'HEAD')
+        target = 'refs/heads/fix/mocx/bug'
+        bare = self.root / 'origin.git'
+        git(self.repo, 'push', 'origin', old_head + ':' + target)
         self.platform.data['prs'] = [{'number': 2, 'state': 'open', 'title': 'fix',
                                       'body': 'Closes #1',
-                                      'head': {'sha': git(self.repo, 'rev-parse', 'HEAD'),
+                                      'head': {'sha': old_head,
                                                'ref': 'fix/mocx/bug'},
                                       'base': {'sha': 'base1', 'ref': 'main'}, 'merged': False,
                                       'mergeable': False, 'draft': False,
@@ -330,9 +525,22 @@ class WorkerTests(unittest.TestCase):
                  {'decision': 'APPROVE', 'reviewer': 'other-reviewer', 'summary': 'resolved',
                   'action': 'edit_pr', 'payload': {'number': 2, 'title': 'fix',
                                                    'body': 'conflict resolved'}})
-        w.publish(execution['id'], execution['token'])
-        bare = self.root / 'origin.git'
-        self.assertEqual(resolved, git(bare, 'rev-parse', 'refs/heads/fix/mocx/bug'))
+        # Report is still on the claim's remote head. On publication, the
+        # CP must push the verified commit before the first platform write.
+        self.assertEqual(old_head, git(bare, 'rev-parse', target))
+        self.assertEqual([], self.platform.writes)
+        write = self.platform.write
+
+        def check_verified_push(action, payload):
+            self.assertEqual('edit_pr', action)
+            self.assertEqual(2, payload['number'])
+            self.assertEqual(resolved, git(bare, 'rev-parse', target))
+            return write(action, payload)
+
+        self.platform.write = check_verified_push
+        receipt = w.publish(execution['id'], execution['token'])
+        self.assertEqual(receipt, self.platform.writes[-1][2])
+        self.assertEqual(resolved, git(bare, 'rev-parse', target))
         with self.assertRaises(subprocess.CalledProcessError):
             git(bare, 'rev-parse', 'refs/heads/feature/mocx/repair-pr-2')
         status = w.status()

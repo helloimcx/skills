@@ -27,6 +27,7 @@ if str(SERVICE) not in sys.path:
 
 from codeloop.cp.runtime import load_config, load_global_worker_config, worker_global_path
 from codeloop.cp.service import Service
+from codeloop.cp.worker import SyncPending
 
 
 def parser():
@@ -36,6 +37,9 @@ def parser():
     sub = p.add_subparsers(dest="command", required=True)
     for name in ("sync", "status", "list", "enable", "disable"):
         q = sub.add_parser(name)
+        if name == "sync":
+            q.add_argument("--wait-seconds", type=int, choices=range(601), metavar="0..600",
+                           help="Remote sync wait budget; 0 returns a job ID immediately")
         if name == "list":
             q.add_argument("--kind")
             q.add_argument("--all", action="store_true",
@@ -57,6 +61,8 @@ def parser():
     q.add_argument("--project", help="project key (default: derive from the working "
                                      "directory's git origin); proposes a grant — an "
                                      "operator still approves it server-side")
+    q = sub.add_parser("sync-status")
+    q.add_argument("--job", required=True, help="Remote sync job ID")
     q = sub.add_parser("claim")
     q.add_argument("--loop", required=True, choices=("discover", "handler", "reviewer"))
     q.add_argument("--worker", help="session label for this claim; default: derive it — "
@@ -150,7 +156,15 @@ def _pre_config_command(args):
 
 def _service_command(service, args):
     if args.command == "sync":
-        return service.sync()
+        if args.wait_seconds is None:
+            return service.sync()
+        if not hasattr(service, "sync_status"):
+            raise ValueError("--wait-seconds requires remote mode")
+        return service.sync(wait_seconds=args.wait_seconds)
+    if args.command == "sync-status":
+        if not hasattr(service, "sync_status"):
+            raise ValueError("sync-status requires remote mode")
+        return service.sync_status(args.job)
     if args.command == "status":
         return service.status()
     if args.command == "list":
@@ -200,6 +214,10 @@ def main(argv=None):
         result = execute(parser().parse_args(argv))
         print(json.dumps({"ok": True, "result": result}, ensure_ascii=False, sort_keys=True))
         return 0
+    except SyncPending as exc:
+        print(json.dumps({"ok": False, "code": "SYNC_PENDING", "message": str(exc),
+                          "job_id": exc.job_id, "state": "RUNNING"}))
+        return 2
     except Exception as exc:
         print(json.dumps({"ok": False, "code": type(exc).__name__, "message": str(exc)},
                          ensure_ascii=False, sort_keys=True))

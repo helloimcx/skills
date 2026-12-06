@@ -16,6 +16,7 @@ from .commands import CommandLedgerMixin
 from .gate import gate_key, linked_issues
 from .report_coverage import coverage_line, validate_coverage
 from .runtime import EXAM_PATH, default_worker, git, resolve_verification, run_checks, run_gate_commands, validate_worktree, version
+from .task_version import has_pull_request_source, task_version
 from .store import Store
 from . import baseline, exam, observer
 
@@ -102,8 +103,12 @@ class Service(CommandLedgerMixin):
         self.store.event('machine.disabled', info)
         return dict(info, removed=existed)
 
+    def _snapshot_fresh(self, synced_at, sync_error):
+        return (not sync_error and synced_at is not None
+                and time.time() - synced_at <= self.cfg['snapshot_ttl'])
+
     def fresh(self):
-        if self.meta('sync_error') or time.time() - self.meta('synced_at', 0) > self.cfg['snapshot_ttl']:
+        if not self._snapshot_fresh(self.meta('synced_at'), self.meta('sync_error')):
             raise ValueError('SNAPSHOT_UNKNOWN_OR_STALE: sync required')
 
     def _exam(self):
@@ -144,22 +149,36 @@ class Service(CommandLedgerMixin):
     def _blocked_cooldowns(self):
         return blocked_mod.cooldown_keys(self.store)
 
+    def _compatible_task_version(self, key, candidate, payload, previous, policy):
+        """Keep an existing legacy version only if the old policy and all
+        semantic facts still match. This preserves active claims and receipts
+        across deployment without resetting the queue or rewriting the ledger."""
+        old = previous.get(key)
+        if not old or old == candidate or not has_pull_request_source(payload):
+            return candidate
+        row = self.store.db.execute(
+            'SELECT payload FROM work_items WHERE key=? AND version=?', (key, old)).fetchone()
+        if row is None:
+            return candidate
+        old_payload = json.loads(row['payload'])
+        if version(old_payload, policy) == old and task_version(old_payload, policy) == candidate:
+            return old
+        return candidate
+
     def _mint(self, key, kind, v, payload, resources, priority,
-              cooldowns, current):
-        """write 事务内派生一条 work item；冷却 key 按探针节拍派 probe 变体。"""
+              cooldowns, current, previous_versions, policy):
+        """write 事务内派生一条 work item；冷却 key 按探针节拍追加变体。"""
         cd = cooldowns.get(key)
-        if cd is None:
-            self.store.put_item(key, kind, v, payload, resources, priority)
-            current[key] = v
-            return
-        # 冷却 key：探针节拍到期才派生 probe 变体（评审 BLOCKER-1 解除路径）
-        if blocked_mod.probe_due(time.time(), cd.get('last_created_at'),
-                                 self.cfg.get('blocked_probe_seconds',
-                                              blocked_mod.DEFAULT_PROBE_SECONDS)):
-            probe = dict(payload, probe=True)
-            pv = version(probe, self.policy())
-            self.store.put_item(key, kind, pv, probe, resources, priority)
-            current[key] = pv
+        if cd is not None:
+            if not blocked_mod.probe_due(time.time(), cd.get('last_created_at'),
+                                         self.cfg.get('blocked_probe_seconds',
+                                                      blocked_mod.DEFAULT_PROBE_SECONDS)):
+                return
+            payload = dict(payload, probe=True)
+            v = task_version(payload, policy)
+        v = self._compatible_task_version(key, v, payload, previous_versions, policy)
+        self.store.put_item(key, kind, v, payload, resources, priority)
+        current[key] = v
 
     def _log_cooldown_flips(self, cooldowns):
         """翻转事件幂等留痕（评审 MINOR）：进入/解除才写，持续期不刷 events。"""
@@ -172,9 +191,10 @@ class Service(CommandLedgerMixin):
         issues = {i['number']: i for i in snapshot['issues']}
         prs = snapshot['prs']
         results = []
+        policy = self.policy()
         def add(key, kind, payload, resources, priority=0):
             payload = self.source(payload)
-            results.append((key, kind, version(payload, self.policy()), payload, resources, priority))
+            results.append((key, kind, task_version(payload, policy), payload, resources, priority))
         window = int(time.time() // self.cfg['discovery_window_seconds'])
         discover_payload = {'task': 'DISCOVERY', 'window': window, 'base_sha': snapshot['base_sha']}
         # The key stays absent when healthy: a constant extra field would rebuild
@@ -453,12 +473,14 @@ class Service(CommandLedgerMixin):
                     self.set_meta('gates', gates)
                 previous = self.meta('exam') or {}
                 current = {}
+                previous_versions = self.meta('current_versions', {})
+                policy = self.policy()
                 # blocked 历史与派生决策同事务同事实（issue #280）
                 cooldowns = self._blocked_cooldowns()
                 self._log_cooldown_flips(cooldowns)
                 for key, kind, v, payload, resources, priority in items:
                     self._mint(key, kind, v, payload, resources, priority,
-                               cooldowns, current)
+                               cooldowns, current, previous_versions, policy)
                 for event in repair_events:
                     self.store.event_with_sources(
                         'pr.handler_repair_needed', event['payload'],
@@ -591,48 +613,74 @@ class Service(CommandLedgerMixin):
                                if value.get('source_id')),
                 'events': len(events)}
 
-    def claim(self, loop, worker=None, item_id=None, ttl=None):
-        # No registry names this machine in the in-process personality, so an
-        # omitted (or blank) worker composes the whole <hostname>/<loop> label.
-        worker = (worker or '').strip() or default_worker(loop)
+    def _check_claim(self, loop):
         self.enabled()
         if loop not in ('discover', 'handler', 'reviewer'):
             raise ValueError('UNKNOWN_LOOP')
-        # A claim without fresh facts is meaningless: refresh a stale snapshot
-        # inline (same pattern as report's built-in re-sync) — and only then
-        # judge the selector, so an item the next sync would mint is not
-        # rejected as unknown.
-        if self.meta('sync_error') or time.time() - self.meta('synced_at', 0) > self.cfg['snapshot_ttl']:
-            self.sync()
+
+    def _prepare_claim(self):
+        self.store.collapse_idle(self.cfg.get('orphan_idle_seconds', 0))
+        self.store.sweep_expired()
+
+    def _check_claim_item(self, item_id):
         if item_id is not None:
             known = self.store.db.execute('SELECT 1 FROM work_items WHERE id=? OR key=?',
                                           (item_id, item_id)).fetchone()
             if known is None:
                 raise ValueError('ITEM_UNKNOWN: claim --item takes a full item id or key '
                                  '(see list); a wrong selector must never look like an empty queue')
-        # Reclaim expired executions before the queue check so a crashed round
-        # cannot wedge candidates behind its resources. Silent corpses (never
-        # a protocol call past claim) are collapsed first: their slot must not
-        # stay hostage to the full lease. A config without the key opts out.
-        self.store.collapse_idle(self.cfg.get('orphan_idle_seconds', 0))
-        self.store.sweep_expired()
+
+    def claim(self, loop, worker=None, item_id=None, ttl=None):
+        # In-process CLI still has no server-side background refresher.
+        worker = (worker or '').strip() or default_worker(loop)
+        self._check_claim(loop)
+        try:
+            self.fresh()
+        except ValueError:
+            self.sync()
+        self._check_claim_item(item_id)
+        self._prepare_claim()
         return self.store.claim(loop, worker,
                                 self.cfg['lease_seconds'] if ttl is None else ttl,
                                 self.cfg['max_parallel'], item_id)
 
-    def claim_raw(self, loop, worker=None, item_id=None, ttl=None):
-        """The claim envelope the server route composes (server.py): the
-        execution plus its item row and policy on success, and on a refusal
-        the holder snapshot (`blocked_by`) so a BLOCKED round reports who
-        until when instead of a bare null. The local carrier and the remote
-        WorkerService then speak one shape."""
-        execution = self.claim(loop, worker, item_id, ttl)
+    def remote_claim(self, loop, worker, item_id, ttl, request=None):
+        """Never fetch GitHub facts in the request thread."""
+        self._check_claim(loop)
+        previous = self.store.claim_replay(request) if request is not None else None
+        if previous is None:
+            self.fresh()
+            self._prepare_claim()
+
+            def check_snapshot():
+                # Recheck inside BEGIN IMMEDIATE: sync can update both facts
+                # and repo policy between the preflight and ledger write.
+                self.fresh()
+                self._check_claim_item(item_id)
+                cached = self.meta('exam')
+                self._repo_exam = exam.overlay(cached) if isinstance(cached, dict) else {}
+                return self.policy()
+
+            outcome = self.store.claim(loop, worker,
+                                       self.cfg['lease_seconds'] if ttl is None else ttl,
+                                       self.cfg['max_parallel'], item_id,
+                                       before_claim=check_snapshot, request=request)
+            execution, policy = outcome if outcome is not None else (None, self.policy())
+        else:
+            execution, policy = previous
+        return self._claim_result(execution, policy)
+
+    def _claim_result(self, execution, policy):
         if execution is None:
-            return {'execution': None, 'item': None,
-                    'policy': self.policy(), 'blocked_by': self.store.last_blocked}
+            return {'execution': None, 'item': None, 'policy': policy,
+                    'blocked_by': self.store.last_blocked}
         item = dict(self.store.db.execute('SELECT * FROM work_items WHERE id=?',
-                                          (execution['item_id'],)).fetchone())
-        return {'execution': execution, 'item': item, 'policy': self.policy()}
+                                         (execution['item_id'],)).fetchone())
+        return {'execution': execution, 'item': item, 'policy': policy}
+
+    def claim_raw(self, loop, worker=None, item_id=None, ttl=None):
+        """In-process response has the same shape as the remote protocol."""
+        return self._claim_result(self.claim(loop, worker, item_id, ttl), self.policy())
 
     def abandon(self, eid, token):
         """Holder-side abandonment (not a loop verb, not exposed to sessions):
@@ -1186,7 +1234,9 @@ class Service(CommandLedgerMixin):
         # Remote (registry-authorized) services report enabled from the
         # authorization itself; the marker is the legacy single-machine path.
         enabled = self._authorization is not None or marker.is_file()
-        return dict(self.store.status(), enabled=enabled, synced_at=self.meta('synced_at'),
-                    sync_error=self.meta('sync_error'), state_dir=self.cfg['state_dir'],
+        synced_at, sync_error = self.meta('synced_at'), self.meta('sync_error')
+        return dict(self.store.status(), enabled=enabled, synced_at=synced_at,
+                    snapshot_fresh=self._snapshot_fresh(synced_at, sync_error),
+                    sync_error=sync_error, state_dir=self.cfg['state_dir'],
                     env_failures=self.meta('env_failures') or {},
                     verification_source='repo' if self._repo_exam else 'machine')
