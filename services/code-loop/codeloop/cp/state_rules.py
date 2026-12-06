@@ -440,6 +440,13 @@ DOCUMENTED_CODES = {
     'DEVELOPER_CANNOT_ACCEPT_OWN_PR': '开发者不得验收自己开发的 PR',
     'INVALID_DECISION': '判定动词必须在角色期望集内',
     'BLOCKED_VISIBILITY_REQUIRED': 'BLOCKED 冲突解必须带可见性评论（非静默红线）',
+    'WAIT_ONLY_FOR_BLOCKED_ISSUE_WITHOUT_PUBLICATION': '结构化等待只用于普通 Handler Issue 的无发布 BLOCKED 报告',
+    'WAIT_CONDITIONS_INVALID': '等待条件限一至五项且必须采用已知结构',
+    'WAIT_CONDITIONS_DUPLICATE': '同一前置条件不得重复登记',
+    'WAIT_PROTOTYPE_HEAD_MISMATCH': '待批原型必须精确匹配该轮绑定提交',
+    'WAIT_PROTOTYPE_VERIFICATION_REQUIRED': '原型需要本轮针对相同提交和输入版本通过的验证',
+    'WAIT_BASE_FILE_INVALID': '依赖证据必须指定相对仓库路径和精确 SHA-256',
+    'WAIT_APPROVAL_MISMATCH': '协调机只能确认仍匹配等待执行 ID 与原型 SHA 的原型',
     'COVERAGE_REQUIRED': 'Approved for manual merge 必带覆盖度核算',
     'COVERAGE_INCOMPLETE': 'Approved 判词的覆盖度必须 ok=true',
     # 绑定/验证的载荷与平台事实
@@ -567,7 +574,7 @@ def disposition_for(message):
 
 _CP_DIR = Path(__file__).resolve().parent
 REVIEW_PATH = _CP_DIR / 'state_space_review.json'
-_SCAN_FILES = ('store.py', 'service.py', 'command_store.py', 'commands.py', 'gate.py')
+_SCAN_FILES = ('store.py', 'service.py', 'command_store.py', 'commands.py', 'gate.py', 'handler_wait.py')
 
 
 def build():
