@@ -103,8 +103,12 @@ class Service(CommandLedgerMixin):
         self.store.event('machine.disabled', info)
         return dict(info, removed=existed)
 
+    def _snapshot_fresh(self, synced_at, sync_error):
+        return (not sync_error and synced_at is not None
+                and time.time() - synced_at <= self.cfg['snapshot_ttl'])
+
     def fresh(self):
-        if self.meta('sync_error') or time.time() - self.meta('synced_at', 0) > self.cfg['snapshot_ttl']:
+        if not self._snapshot_fresh(self.meta('synced_at'), self.meta('sync_error')):
             raise ValueError('SNAPSHOT_UNKNOWN_OR_STALE: sync required')
 
     def _exam(self):
@@ -1230,7 +1234,9 @@ class Service(CommandLedgerMixin):
         # Remote (registry-authorized) services report enabled from the
         # authorization itself; the marker is the legacy single-machine path.
         enabled = self._authorization is not None or marker.is_file()
-        return dict(self.store.status(), enabled=enabled, synced_at=self.meta('synced_at'),
-                    sync_error=self.meta('sync_error'), state_dir=self.cfg['state_dir'],
+        synced_at, sync_error = self.meta('synced_at'), self.meta('sync_error')
+        return dict(self.store.status(), enabled=enabled, synced_at=synced_at,
+                    snapshot_fresh=self._snapshot_fresh(synced_at, sync_error),
+                    sync_error=sync_error, state_dir=self.cfg['state_dir'],
                     env_failures=self.meta('env_failures') or {},
                     verification_source='repo' if self._repo_exam else 'machine')
