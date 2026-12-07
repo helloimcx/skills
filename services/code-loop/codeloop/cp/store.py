@@ -33,7 +33,7 @@ def _json(value):
 
 def _resources(values):
     if not isinstance(values, list) or not values:
-        raise ValueError('resources must be a non-empty list (use path:* for unknown scope)')
+        raise ValueError('resources must be a non-empty list')
     result = []
     for value in values:
         if not isinstance(value, str) or not value or '\\' in value or '\x00' in value:
@@ -105,6 +105,12 @@ class Store(CommandStore):
                 worktree TEXT, branch TEXT, head TEXT, result TEXT,
                 item_version TEXT NOT NULL, created_at REAL NOT NULL,
                 last_seen_at REAL
+            );
+            CREATE TABLE IF NOT EXISTS claim_requests (
+                machine_id TEXT NOT NULL, request_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL, policy TEXT NOT NULL,
+                execution_id TEXT NOT NULL REFERENCES executions(id) ON DELETE CASCADE,
+                PRIMARY KEY (machine_id, request_id)
             );
             CREATE TABLE IF NOT EXISTS leases (
                 resource TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id),
@@ -409,9 +415,32 @@ class Store(CommandStore):
                 # Missing/changed/unreadable locks are conservative leftovers.
                 continue
 
-    def claim(self, kind, worker, ttl=1800, limit=3, item_id=None):
+    def claim_replay(self, request):
+        machine_id, request_id, fingerprint = request
+        row = self.db.execute(
+            """SELECT e.*, r.fingerprint AS receipt_fingerprint, r.policy AS receipt_policy,
+                      EXISTS(SELECT 1 FROM outbox o WHERE o.execution_id=e.id) AS has_outbox
+               FROM claim_requests r JOIN executions e ON e.id=r.execution_id
+               WHERE r.machine_id=? AND r.request_id=?""", (machine_id, request_id)).fetchone()
+        if row is None:
+            return None
+        if row['receipt_fingerprint'] != fingerprint:
+            raise ValueError('CLAIM_REQUEST_MISMATCH: request ID already used with different inputs')
+        if (row['state'] != 'RUNNING' or row['expires_at'] <= time.time()
+                or row['worktree'] is not None or row['result'] is not None or row['has_outbox']):
+            raise ValueError('CLAIM_REQUEST_CLOSED: execution is no longer awaiting handoff')
+        execution = dict(row)
+        policy = json.loads(execution.pop('receipt_policy'))
+        for field in ('receipt_fingerprint', 'has_outbox', 'result'):
+            execution.pop(field)
+        return execution, policy
+
+    def claim(self, kind, worker, ttl=1800, limit=3, item_id=None, *,
+              before_claim=None, request=None):
         self._ttl(ttl)
-        if not isinstance(worker, str) or not worker or isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        if (not isinstance(worker, str) or not worker
+                or (limit is not None and (isinstance(limit, bool)
+                    or not isinstance(limit, int) or limit < 1))):
             raise ValueError('worker and positive integer limit are required')
         now = time.time()
         created_locks = []
@@ -425,6 +454,14 @@ class Store(CommandStore):
         self.last_blocked = None
         try:
             with self.transaction():
+                if request is not None:
+                    previous = self.claim_replay(request)
+                    if previous is not None:
+                        # A concurrent retry won between the preflight and
+                        # this write transaction. Never allocate a second row.
+                        return previous
+                policy = before_claim() if before_claim is not None else None
+                now = time.time()
                 active = self.db.execute('''SELECT e.*, w.resources, w.kind, w.key AS item_key
                     FROM executions e JOIN work_items w ON w.id=e.item_id
                     WHERE e.state IN ('RUNNING','VERIFYING')''').fetchall()
@@ -443,7 +480,12 @@ class Store(CommandStore):
                     query += ' AND (id=? OR key=?)'
                     args += [item_id, item_id]
                 query += ' ORDER BY priority DESC,created_at,id'
+                meta = self.db.execute("SELECT value FROM meta WHERE key='current_versions'").fetchone()
+                current = json.loads(meta['value']) if meta else None
                 for item in self.db.execute(query, args).fetchall():
+                    if meta and (not isinstance(current, dict) or current.get(item['key']) != item['version']):
+                        self.db.execute("UPDATE work_items SET state='CANCELLED' WHERE id=?", (item['id'],))
+                        continue
                     resources = json.loads(item['resources'])
                     blockers = [row for row in active
                                 if row['id'] not in stolen_ids
@@ -498,6 +540,10 @@ class Store(CommandStore):
                         self.db.execute('INSERT INTO leases VALUES (?,?,?,?)',
                                         (resource, execution_id, token, expires_at))
                     self.db.execute("UPDATE work_items SET state='RUNNING' WHERE id=?", (item['id'],))
+                    if request is not None:
+                        self.db.execute(
+                            'INSERT INTO claim_requests VALUES (?,?,?,?,?)',
+                            (*request, _json(policy), execution_id))
                     self.event('execution.claimed', {'id': execution_id, 'item_id': item['id'], 'token': token})
                     result = dict(self.db.execute('SELECT * FROM executions WHERE id=?', (execution_id,)).fetchone())
                     # The report payload column is definitionally null at claim
@@ -513,7 +559,7 @@ class Store(CommandStore):
             # stolen victims are released even when no candidate wins.
             for victim_id, victim_token, victim_resources in stolen:
                 self._release_locks(victim_resources, victim_id, victim_token)
-            return result
+            return (result, policy) if before_claim is not None else result
         except BaseException:
             # Only remove complete ownership records from this attempted claim.
             # A crash during mkdir/owner write intentionally leaves an orphan;
@@ -528,6 +574,8 @@ class Store(CommandStore):
         """Holder snapshot when the kind's parallel slots are full, else None.
         Expired leases are not capacity and never appear; live leases are not
         stealable, so the snapshot only tells the caller who until when."""
+        if limit is None:
+            return None
         holders = [row for row in active
                    if row['kind'] == kind and row['expires_at'] > now]
         if len(holders) < limit:
@@ -565,9 +613,17 @@ class Store(CommandStore):
                                           (victim['item_id'],)).fetchone()['resources'])
 
     def _requeue_or_cancel_item(self, item_id):
-        """A dead round without effects re-runs: the item goes back to READY
-        unless sync already produced a newer READY successor for the key."""
-        item = self.db.execute('SELECT key FROM work_items WHERE id=?', (item_id,)).fetchone()
+        """Requeue a dead round only while its input remains current.
+
+        Standalone stores without a sync map retain the legacy successor check.
+        The caller holds the write transaction, as does a sync updating the map.
+        """
+        item = self.db.execute('SELECT key,version FROM work_items WHERE id=?', (item_id,)).fetchone()
+        meta = self.db.execute("SELECT value FROM meta WHERE key='current_versions'").fetchone()
+        current = json.loads(meta['value']) if meta else None
+        if meta and (not isinstance(current, dict) or current.get(item['key']) != item['version']):
+            self.db.execute("UPDATE work_items SET state='CANCELLED' WHERE id=?", (item_id,))
+            return
         successor = self.db.execute(
             "SELECT 1 FROM work_items WHERE key=? AND state='READY' AND id!=?",
             (item['key'], item_id)).fetchone()

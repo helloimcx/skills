@@ -51,6 +51,13 @@ DEFAULT_PROMPT_TEMPLATE_NO_ENTRY = (
     "项目入口文档不存在，绑定项与覆盖项以本轮定向指令为准，"
     "最终只输出规则文档规定的简短总结。"
     "跨轮状态只认 state 文件，不依赖本会话之前的记忆。")
+# The Control Plane owns the push. A direct push before report changes the
+# observed PR head, invalidating the live claim just like an outside edit.
+HANDLER_DELIVERY_CONTRACT = (
+    '\nHandler 普通 PR 交付必须先在本地提交，再按 verify → report → publish。'
+    '新 PR 报 create_pr，修复已有 PR 报 edit_pr；只由 CP publish 推送和创建/更新 PR。'
+    '不要手动 git push，也不要在 publish 前用 gh/API 创建或编辑 PR。'
+    '本发布顺序优先于项目入口中的旧版交付步骤。')
 # The dashboard's manual review trigger is the one place a value other than
 # the two doc paths may reach a prompt: a card click carries its target PR
 # number, validated as a positive int before it is ever formatted in here.
@@ -94,6 +101,55 @@ PROMPT_FILE_PREFIX = "trigger-prompt-"
 PROMPT_FILE_LEGACY = "trigger-prompt.txt"   # pre-2026-09-18 name, pruned
 PROMPT_RETENTION_SECONDS = 7 * 86400
 SPAWN_LOG = "trigger-spawn.log"
+
+
+def _acquire_state_lock(state_dir):
+    """Serialize trigger evaluations for one project across processes.
+
+    The cursor and spawn decision form one critical section: without a lock,
+    simultaneous scheduler ticks can both read the same unseen issue set and
+    overwrite each other's `seen` updates after launching duplicate sessions.
+    """
+    directory = Path(state_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    handle = (directory / 'trigger-state.lock').open('a+b')
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b'0')
+                handle.flush()
+            handle.seek(0)
+            while True:
+                try:
+                    # LK_LOCK gives up after roughly ten retries on Windows;
+                    # retry non-blocking attempts so a slow API call never
+                    # lets a second scheduler overwrite this cursor.
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if getattr(exc, 'errno', None) not in (13, 36):
+                        raise
+                    time.sleep(0.1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        return handle
+    except Exception:
+        handle.close()
+        raise
+
+
+def _release_state_lock(handle):
+    if os.name == 'nt':
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    handle.close()
 
 
 def _round_claim_fields(round_claim):
@@ -177,7 +233,8 @@ def build_round_prompt(loop, row, number=None, round_claim=None):
         if round_claim is not None:
             raise ValueError('ROUND_CLAIM_WITHOUT_TARGET: round_claim needs a PR number')
         rules_doc, entry_doc = _round_docs(loop, spec, row)
-        return _round_bootstrap(rules_doc, entry_doc)
+        prompt = _round_bootstrap(rules_doc, entry_doc)
+        return prompt + HANDLER_DELIVERY_CONTRACT if loop == 'handler' else prompt
     if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
         raise ValueError('TARGET_INVALID: number must be a positive integer')
     if round_claim is None:
@@ -211,6 +268,10 @@ def build_round_prompt(loop, row, number=None, round_claim=None):
 
 def _repair_instruction(task, reasons):
     reasons = set(reasons or ())
+    if task == 'PR_REVIEW_FIX' and 'validation_failed' in reasons:
+        return ('先依据当前 head/base 的失败复现证据判定归属：PR head 红且基线绿才修 PR；'
+                '分叉点红而当前基线绿则同步基线；当前基线也红或环境故障时不编辑 PR，'
+                '记录证据并转入独立基线/门禁处理。')
     if task == 'PR_REVIEW_FIX' and 'merge_conflict' in reasons:
         return ('先按评审意见修复，再合并 origin/<基线分支> 并解决冲突；'
                 '保留双方意图，完成两类修复后验证。')
@@ -227,6 +288,8 @@ def _repair_instruction(task, reasons):
 
 
 def _uncertainty_instruction(task, reasons):
+    if task == 'PR_REVIEW_FIX' and 'validation_failed' in set(reasons or ()):
+        return '无法从 head/base 验证证据判定失败归属时按契约 report BLOCKED 并在 PR 留下命令、head/base SHA 和证据，不编辑 PR。'
     if task == 'PR_REVIEW_FIX' and 'merge_conflict' not in set(reasons or ()):
         return '无法判断评审意见时按契约 report BLOCKED 并留痕评论，不自行扩展修复范围。'
     return '判不了的冲突按契约 report BLOCKED 并留痕评论（禁止猜测），不硬造解决方案。'
@@ -346,9 +409,9 @@ def load_triggers(path):
         if (not isinstance(prefixes, list) or not prefixes
                 or not all(isinstance(x, str) and x for x in prefixes)):
             raise ValueError('INVALID_CONFIG: title_prefix_any')
-    for key, default in (('cooldown_minutes', 30), ('max_rounds_per_day', 12)):
+    for key, default in (('cooldown_minutes', 0), ('max_rounds_per_day', 0)):
         value = cfg.get(key, default)
-        if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
             raise ValueError('INVALID_CONFIG: ' + key)
         cfg[key] = value
     spawn = cfg.get('spawn', {})
@@ -528,6 +591,7 @@ def run(cfg_path, mode='run', dry_run=False, now=None, github_factory=None,
         gitea_factory=None):
     """One deterministic trigger evaluation; never raises, returns a decision."""
     state_dir = None
+    state_lock = None
     try:
         if mode not in ('check', 'run'):
             raise ValueError('UNKNOWN_MODE')
@@ -536,6 +600,7 @@ def run(cfg_path, mode='run', dry_run=False, now=None, github_factory=None,
         cp_path = Path(str(cfg_path)).expanduser().resolve().parent / 'control-plane.json'
         cp_cfg = (config_provider or _load_cp_config)(cp_path, cfg['repo_cwd'])
         state_dir = Path(cp_cfg['state_dir'])
+        state_lock = _acquire_state_lock(state_dir)
         state, fresh = load_state(state_dir)
         if state is None:
             state = {'seen': {}, 'last_fired': 0.0,
@@ -546,7 +611,7 @@ def run(cfg_path, mode='run', dry_run=False, now=None, github_factory=None,
             log_decision(state_dir, now, decision)
             return decision
 
-        if now - state['last_fired'] < cfg['cooldown_minutes'] * 60:
+        if cfg['cooldown_minutes'] and now - state['last_fired'] < cfg['cooldown_minutes'] * 60:
             return finish(_decision('SKIPPED_COOLDOWN', reason='cooldown window'))
         status = (service_factory or (lambda c: Service(c)))(cp_cfg).status()
         if not status.get('enabled'):
@@ -563,13 +628,14 @@ def run(cfg_path, mode='run', dry_run=False, now=None, github_factory=None,
             return finish(_decision('SKIPPED_BOOTSTRAP', matched, 'cursor primed'))
         if not matched:
             return finish(_decision('SKIPPED_NO_MATCH', reason='no new matching issue'))
-        if (status.get('executions') or {}).get('RUNNING', 0):
-            # Busy is temporary: seen stays clean so a later tick can fire.
-            return finish(_decision('SKIPPED_BUSY', matched, 'cp execution running'))
-        if state['fired_date'] == day_key(now) and state['fired_count'] >= cfg['max_rounds_per_day']:
+        if (cfg['max_rounds_per_day']
+                and state['fired_date'] == day_key(now)
+                and state['fired_count'] >= cfg['max_rounds_per_day']):
             return finish(_decision('SKIPPED_DAILY_CAP', matched, 'daily cap reached'))
         prompt = cfg['spawn']['prompt_template'].format(
             rules_doc=cfg['rules_doc'], entry_doc=cfg['entry_doc'])
+        if cfg['loop'] == 'handler':
+            prompt += HANDLER_DELIVERY_CONTRACT
         if mode == 'check':
             return finish(_decision('MATCHED', matched, 'check only', prompt=prompt))
         # Seen is marked on the attempt, not the outcome: a failed spawn must
@@ -592,6 +658,9 @@ def run(cfg_path, mode='run', dry_run=False, now=None, github_factory=None,
                     'reason': '%s: %s' % (type(exc).__name__, exc)}
         log_decision(state_dir, time.time(), decision)
         return decision
+    finally:
+        if state_lock is not None:
+            _release_state_lock(state_lock)
 
 
 def main(argv=None, **deps):

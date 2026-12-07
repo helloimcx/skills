@@ -26,6 +26,64 @@ from codeloop.cp.service import Service
 from _service_test_base import Platform, git, ServiceTestsBase
 
 class ServiceTests(ServiceTestsBase):
+    def test_expired_review_of_merged_pr_is_not_requeued_after_sync(self):
+        pr = self.pr()
+        pr['body'] = 'fix'
+        self.platform.data['issues'] = []
+        self.platform.data['prs'] = [pr]
+        self.s.sync()
+        execution = self.s.claim('reviewer', 'old-worker')
+        self.assertIsNotNone(execution)
+        self.platform.data['prs'] = []  # merged or closed before the next sync
+        self.expire_observer()
+        self.s.sync()
+        self.s.store.db.execute('UPDATE executions SET expires_at=? WHERE id=?',
+                                (time.time() - 1, execution['id']))
+        self.assertIsNone(self.s.claim('reviewer', 'new-worker'))
+        row = self.s.store.db.execute('SELECT state FROM work_items WHERE id=?',
+                                      (execution['item_id'],)).fetchone()
+        self.assertEqual('CANCELLED', row['state'])
+
+    def test_unlimited_parallel_claims_are_supported(self):
+        self.s.cfg['max_parallel'] = None
+        self.s.sync()
+        for number in range(1, 6):
+            self.s.store.put_item('review:%s' % number, 'reviewer', 'v1',
+                                  {'pr': number}, ['pr-%s' % number])
+        current = self.s.meta('current_versions')
+        current.update({'review:%s' % number: 'v1' for number in range(1, 6)})
+        self.s.set_meta('current_versions', current)
+        claims = [self.s.claim('reviewer', 'worker-%s' % number)
+                  for number in range(1, 6)]
+        self.assertEqual(5, len([claim for claim in claims if claim]))
+
+    def test_handler_defaults_to_object_locks_and_honors_explicit_paths(self):
+        self.platform.data['issues'] = [self.issue(),
+                                        dict(self.issue(), number=3, title='[Content] second')]
+        self.s.sync()
+        items = [item for item in self.s.store.items('handler')
+                 if item['state'] == 'READY']
+        self.assertEqual(2, len(items))
+        self.assertTrue(all(not any(r.startswith('path:') for r in json.loads(item['resources']))
+                            for item in items))
+        first = self.s.claim('handler', 'worker-1', item_id='issue:1')
+        second = self.s.claim('handler', 'worker-2', item_id='issue:3')
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+
+        scoped, platform = self._fresh({'issue_scopes': {'1': ['src/core'],
+                                                          '3': ['src/core']}})
+        platform.data['issues'] = [self.issue(),
+                                   dict(self.issue(), number=3, title='[Content] second')]
+        scoped.sync()
+        scoped_items = [item for item in scoped.store.items('handler')
+                        if item['state'] == 'READY']
+        self.assertTrue(all('path:src/core' in json.loads(item['resources'])
+                            for item in scoped_items))
+        claim = scoped.claim('handler', 'scoped-1', item_id='issue:1')
+        self.assertIsNotNone(claim)
+        self.assertIsNone(scoped.claim('handler', 'scoped-2', item_id='issue:3'))
+
     def test_claim_requires_machine_enable_marker(self):
         self.s.sync()
         self.assertEqual(len(self.s.store.items('discover')), 1)
@@ -63,6 +121,9 @@ class ServiceTests(ServiceTestsBase):
         self.assertNotIn('result', execution)
         # claim_raw shares the shape for the in-process CLI carrier.
         self.s.store.put_item('pr-1', 'reviewer', 'v1', {'pr': 1}, ['pr-1'])
+        current = self.s.meta('current_versions')
+        current['pr-1'] = 'v1'
+        self.s.set_meta('current_versions', current)
         envelope = self.s.claim_raw('reviewer', 'worker2')
         self.assertNotIn('result', envelope['execution'])
 

@@ -428,7 +428,9 @@ RULES = [
 DOCUMENTED_CODES = {
     # 机器级与同步前置
     'MACHINE_NOT_ENABLED': '未启用机器对写动词一律拒绝（读 sync/list/status 不设限）',
-    'SNAPSHOT_UNKNOWN_OR_STALE': '无新鲜快照的 claim/report 无意义；report 内建自动 re-sync 自愈（#66）',
+    'SNAPSHOT_UNKNOWN_OR_STALE': '远端 claim 无新鲜快照时后台刷新且不分配租约；report 保留自动 re-sync（#66）',
+    'CLAIM_REQUEST_MISMATCH': '同一机器的领取请求 ID 不可变更角色、工作项或租约参数',
+    'CLAIM_REQUEST_CLOSED': '已接手、已上报、已过期或终态的执行不能通过原请求 ID 再领取',
     'PROJECT_KEY_REQUIRED': 'observer store 需要项目键（服务端初始化前置）',
     'INVALID_SNAPSHOT': '平台快照形状不完整 ⇒ sync 响亮失败，不覆盖旧快照',
     # 报告内容校验（依赖 result 内容而非格子状态）
@@ -478,7 +480,7 @@ DOCUMENTED_CODES = {
     'BATCH_ACTION_FORBIDDEN': '批量发布只允许 create_issue',
     'BATCH_PAYLOAD_TOO_LARGE': '批量发布总载荷限制大小，避免超出报告存储边界',
     'DUPLICATE_BATCH_ISSUE': '同一批次不能发布重复标题/正文的 Issue',
-    'INVALID_ACTIONS': '批量 actions 必须是 2 至 10 项的列表',
+    'INVALID_ACTIONS': 'Discover actions 必须是非空列表',
     'INVALID_ACTION_ENTRY': '批量动作项必须只含 action/payload 且形状有效',
     'INVALID_ACTION_INDEX': 'Worker 只能请求当前报告中存在的批量动作索引',
     'INVALID_ISSUE_BODY_LENGTH': 'Issue 正文必须在平台允许长度内',
@@ -487,7 +489,7 @@ DOCUMENTED_CODES = {
     'REPORT_CHANGED': '发布前报告必须与签发意图时的报告完全一致',
     'REVIEW_COMMENT_REQUIRED': 'PR 首评（无既有判词评论）必须走 review_comment 动作',
     'GATE_REPAIR_PROOF_REQUIRED': 'GATE_REPAIR 判 RESOLVED 须有绿色验证证据',
-    'INDEPENDENT_POST_MERGE_REVIEW_REQUIRED': 'POST_MERGE 关闭须独立判断证据（经 _require_independent_judgment 再抛）',
+    'INDEPENDENT_POST_MERGE_REVIEW_REQUIRED': 'POST_MERGE 关闭须独立判断证据（经 _require_current_judgment 再抛）',
     'JUDGMENT_STALE': '判定滞后于验证（report after verification）——证据新鲜度守卫',
     # 发布载荷与平台事实 / 竞态
     'PR_BRANCH_BASE_MISMATCH': 'create_pr 的 head/base 必须与执行分支/基线一致',
