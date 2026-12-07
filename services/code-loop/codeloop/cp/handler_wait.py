@@ -11,8 +11,16 @@ def validate(result, item, source, execution):
     if 'waiting_on' not in result:
         return
     if (item['kind'] != 'handler' or source.get('task') != 'ISSUE_IMPLEMENTATION'
-            or result['decision'] != 'BLOCKED' or {'action', 'actions', 'payload', 'gate'} & result.keys()):
+            or result['decision'] != 'BLOCKED' or {'actions', 'gate'} & result.keys()):
         raise ValueError('WAIT_ONLY_FOR_BLOCKED_ISSUE_WITHOUT_PUBLICATION')
+    payload = result.get('payload')
+    issue = source.get('issue') or {}
+    if (result.get('action') != 'comment_issue' or not isinstance(payload, dict)
+            or set(payload) != {'number', 'body'}
+            or not isinstance(payload.get('body'), str) or not payload['body'].strip()):
+        raise ValueError('WAIT_VISIBILITY_REQUIRED')
+    if payload['number'] != issue.get('number'):
+        raise ValueError('WRONG_ISSUE_TARGET')
     conditions = result['waiting_on']
     if not isinstance(conditions, list) or not 1 <= len(conditions) <= 5:
         raise ValueError('WAIT_CONDITIONS_INVALID')

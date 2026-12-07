@@ -22,10 +22,59 @@ class HandlerWaitTests(ServiceTestsBase):
         return e
 
     def report_wait(self, e, conditions):
-        return self.s.report(e['id'], e['token'], {
+        out = self.s.report(e['id'], e['token'], {
             'decision': 'BLOCKED', 'reviewer': e['worker'], 'summary': 'external prerequisites',
+            'action': 'comment_issue',
+            'payload': {'number': 1, 'body': 'Waiting for the listed prerequisites.'},
             'waiting_on': conditions,
         })
+        if out['execution_state'] == 'ACTIVE':
+            self.s.publish(e['id'], e['token'])
+            return dict(out, execution_state='SUCCEEDED', delivery_state='WAITING')
+        return out
+
+    def test_wait_requires_visible_issue_comment(self):
+        e = self.prepare()
+        with self.assertRaisesRegex(ValueError, 'WAIT_VISIBILITY_REQUIRED'):
+            self.s.report(e['id'], e['token'], {
+                'decision': 'BLOCKED', 'reviewer': e['worker'], 'summary': 'external prerequisites',
+                'waiting_on': [{'kind': 'prototype_approval', 'sha': HEAD}],
+            })
+
+    def test_wait_comment_must_target_the_claimed_issue(self):
+        e = self.prepare()
+        with self.assertRaisesRegex(ValueError, 'WRONG_ISSUE_TARGET'):
+            self.s.report(e['id'], e['token'], {
+                'decision': 'BLOCKED', 'reviewer': e['worker'], 'summary': 'external prerequisites',
+                'action': 'comment_issue',
+                'payload': {'number': 2, 'body': 'Waiting for the listed prerequisites.'},
+                'waiting_on': [{'kind': 'prototype_approval', 'sha': HEAD}],
+            })
+
+    def test_wait_is_parked_only_after_issue_comment_is_delivered(self):
+        e = self.prepare()
+        out = self.s.report(e['id'], e['token'], {
+            'decision': 'BLOCKED', 'reviewer': e['worker'], 'summary': 'external prerequisites',
+            'action': 'comment_issue',
+            'payload': {'number': 1, 'body': 'Waiting for the listed prerequisites.'},
+            'waiting_on': [{'kind': 'prototype_approval', 'sha': HEAD}],
+        })
+        self.assertEqual(out['execution_state'], 'ACTIVE')
+        self.assertEqual(self.s.store.db.execute('SELECT count(*) FROM handler_waits').fetchone()[0], 0)
+        self.assertEqual(self.s.store.db.execute('SELECT count(*) FROM leases').fetchone()[0], 1)
+
+        self.s.publish(e['id'], e['token'])
+
+        self.assertEqual(self.platform.writes[-1][0], 'comment_issue')
+        body = self.platform.writes[-1][1]['body']
+        self.assertIn('Decision: Blocked', body)
+        self.assertIn('prototype_approval', body)
+        self.assertIn('Waiting for the listed prerequisites.', body)
+        self.assertEqual(self.s.store.db.execute('SELECT count(*) FROM handler_waits').fetchone()[0], 1)
+        self.assertEqual(self.s.store.db.execute('SELECT count(*) FROM leases').fetchone()[0], 0)
+        item_state = self.s.store.db.execute('SELECT state FROM work_items WHERE id=?',
+                                             (e['item_id'],)).fetchone()['state']
+        self.assertEqual(item_state, 'BLOCKED')
 
     def test_wait_crosses_versions_releases_lease_and_resumes_after_all_proofs(self):
         e = self.prepare()

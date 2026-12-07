@@ -1060,6 +1060,11 @@ class Service(CommandLedgerMixin):
             p['body'] = ('Decision: ' + {'BLOCKED': 'Blocked'}[result['decision']]
                          + '\nHead: ' + source['pr']['head']['sha']
                          + '\nBase: ' + source['base_sha'] + '\n' + result['summary'] + '\n' + p.get('body', ''))
+        if action == 'comment_issue' and result.get('waiting_on'):
+            # Make the prerequisites visible in the durable GitHub record,
+            # including when the caller's prose is brief.
+            p['body'] = ('Decision: Blocked\nWaiting on: ' + dump(result['waiting_on'])
+                         + '\n' + result['summary'] + '\n' + p.get('body', ''))
         self._exam_guard(action, source, p)
         if 'body' in p:
             # Identity signature: human-readable line on top, machine marker at

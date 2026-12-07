@@ -208,7 +208,7 @@ def linked_issues(prs):
 
 
 _ACTION_SCOPE = {'discover': ('create_issue', 'comment_issue', 'close_issue'),
-                 'handler': ('create_pr', 'edit_pr', 'close_issue', 'comment_pr'),
+                 'handler': ('create_pr', 'edit_pr', 'close_issue', 'comment_issue', 'comment_pr'),
                  'reviewer': ('review_comment',)}
 
 _PAYLOAD_FIELDS = {'create_issue': {'title', 'body'}, 'comment_issue': {'number', 'body'},
@@ -276,6 +276,17 @@ def _check_pr_targets(source, action, p, decision):
         raise ValueError('USE_EXISTING_PR')
 
 
+def _check_handler_issue_comment(item, source, result, action, p):
+    if action != 'comment_issue' or item['kind'] != 'handler':
+        return
+    issue = source.get('issue') or {}
+    if (source.get('task') != 'ISSUE_IMPLEMENTATION' or result['decision'] != 'BLOCKED'
+            or not result.get('waiting_on')):
+        raise ValueError('ACTION_DECISION_MISMATCH')
+    if p.get('number') != issue.get('number'):
+        raise ValueError('WRONG_ISSUE_TARGET')
+
+
 def authorize(service, item, source, result):
     validator = getattr(service.platform, 'validate_action', None)
     actions = result.get('actions')
@@ -296,6 +307,7 @@ def authorize(service, item, source, result):
             issue = next((i for i in snapshot['issues'] if i['number'] == p.get('number')), None)
             if issue is None:
                 raise ValueError('ISSUE_REQUIRED_NOT_PR')
+        _check_handler_issue_comment(item, source, result, action, p)
         _check_close_target(service, item, source, action, p, snapshot, issue)
         _check_pr_targets(source, action, p, result['decision'])
 
@@ -357,6 +369,11 @@ def publish_gate(service, e, item, source, result, context=None):
     if result['action'] == 'comment_pr':
         # BLOCKED visibility comment: judge-and-publish only — by definition
         # there is no verification evidence or push behind a blocked round.
+        return
+    if (kind == 'handler' and result['action'] == 'comment_issue'
+            and decision == 'BLOCKED' and result.get('waiting_on')):
+        # A typed wait is parked only after the visibility comment's outbox
+        # receipt is SENT; no implementation verification is implied here.
         return
     if result['action'] == 'close_issue':
         return _gate_close_issue(service, e, source, result, context)
@@ -423,9 +440,12 @@ def _validate_gate_repair(service, item, payload, result, eid):
 
 def _require_independent_reviewer(service, e, item, payload, result):
     action = result.get('action')
+    issue_wait_comment = (action == 'comment_issue' and result['decision'] == 'BLOCKED'
+                          and bool(result.get('waiting_on')))
     handler_self_report = (item['kind'] == 'handler' and (
         (action in ('create_pr', 'edit_pr') and result['decision'] == 'APPROVE')
-        or (result['decision'] == 'BLOCKED' and action in (None, 'comment_pr'))))
+        or (result['decision'] == 'BLOCKED' and action in (None, 'comment_pr'))
+        or issue_wait_comment))
     if not handler_self_report and result['reviewer'] == e['worker']:
         raise ValueError('INDEPENDENT_REVIEW_REQUIRED')
     if item['kind'] != 'reviewer' or not payload.get('pr'):

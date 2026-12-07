@@ -79,8 +79,9 @@ python scripts/control_plane.py publish --execution <EXECUTION_ID> --token <TOKE
 
 ### 等待前置条件（普通 Issue）
 
-只有可明确验证、暂时阻止普通 Issue 实现的外部前置条件，才使用无发布动作的
-`decision: "BLOCKED"` + `waiting_on`。它保留报告、释放租约，并让其他任务正常领取。
+只有可明确验证、暂时阻止普通 Issue 实现的外部前置条件，才使用
+`decision: "BLOCKED"` + `waiting_on`，并附 `action: "comment_issue"` 与该 Issue 的可见说明。
+控制面只有在评论发布回执确认送达后才会记录等待、释放租约并让其他任务正常领取。
 更新 Issue 正文、底座变化或普通评论本身都不会解除等待。条件全部满足后由下一次同步
 重新入队，领取响应携带 `resumed_wait`（来源 execution 与对应条件）。
 
@@ -100,7 +101,7 @@ python scripts/control_plane.py --config <项目配置> approve-handler-prototyp
 ```
 这是协调机本地操作，不是 Worker 动词；普通 GitHub 评论或执行成功不构成审批。
 报告中的 `execution_state=SUCCEEDED` 只说明本轮上报完成；`delivery_state=WAITING`
-不表示发布。新 PR 仍只以 `create_pr` 的正式回执为准。
+表示可见说明已发布且 Issue 已等待。新 PR 仍只以 `create_pr` 的正式回执为准。
 
 ---
 
