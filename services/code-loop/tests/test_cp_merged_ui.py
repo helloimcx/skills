@@ -5,15 +5,14 @@ standalone dashboard (same handler factory), so the tests here assert the
 mounting — loopback-only binding, live routes on the merged process, and the
 retired standalone entry's refusal."""
 import json
-import os
 import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 import sys as _sys
 from pathlib import Path as _Path
@@ -27,6 +26,7 @@ import dashboard
 import cp_server
 from codeloop.cp.server import Coordinator
 from codeloop.dash import collect
+from codeloop.operator import face as operator_face
 
 
 def get(base, path):
@@ -52,6 +52,10 @@ class MergedUiListenerTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.home_patch = patch.object(cp_server, 'data_home', return_value=self.root)
         self.home_patch.start()
+        self._operator_wired = set(operator_face.WIRED)
+        self._operator_executor = operator_face._EXECUTOR
+        self._db = collect.DEFAULT_DB
+        collect.DEFAULT_DB = self.root / 'dash.sqlite'
         (self.root / 'projects').mkdir()
         self.settings = {'projects_root': str(self.root / 'projects'),
                          'ui_host': '127.0.0.1', 'ui_port': 0}
@@ -59,11 +63,22 @@ class MergedUiListenerTests(unittest.TestCase):
                                        self.root / 'registry.sqlite')
 
     def tearDown(self):
+        collect.DEFAULT_DB = self._db
+        operator_face.WIRED.clear()
+        operator_face.WIRED.update(self._operator_wired)
+        operator_face._EXECUTOR = self._operator_executor
         self.home_patch.stop()
         self.tmp.cleanup()
 
     def test_ui_serves_views_from_the_merged_process(self):
-        httpd, db = cp_server._ui_listener(self.settings, self.coordinator)
+        # Force the operator-enabled branch even on machines where its local
+        # dashboard config is absent. _ui_listener wires module-global face
+        # state, so tearDown must restore it before sibling test modules run.
+        with patch.object(cp_server, '_dash_config',
+                          return_value={'operator': {'enabled': True}}), \
+                patch.object(cp_server.operator_wiring, 'start_consumer',
+                             return_value=(None, None)):
+            httpd, db = cp_server._ui_listener(self.settings, self.coordinator)
         self.assertIsNotNone(httpd)
         try:
             self.assertEqual('127.0.0.1', httpd.server_address[0])
