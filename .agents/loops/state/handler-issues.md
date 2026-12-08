@@ -1,9 +1,10 @@
 # handler 处置台账
 
-## 快照表（2026-12-07，全量 Open Issues）
+## 快照表（2026-12-09，全量 Open Issues）
 
 | # | 标题 | 状态 | 理由 |
 |---|------|------|------|
+| 70 | [❓needs-human] [code-loop][Reviewer] review:285 连续两日报告被 INDEPENDENT_REVIEW_REQUIRED 拒发 — 真实 worker 身份与独立审查门禁死锁 | OPEN | 等待人工处理 |
 | 63 | [❓needs-human] agentdock PR #306 被基线沙箱 public-egress 卡死 — 本机 HTTPS 到 1.1.1.1 超时（非 PR 缺陷） | OPEN | 等待人工处理 |
 | 62 | [❓needs-human] outbox 3cb00a SENDING 未决：review:32 的 Changes requested 评论未发布，需人工 reconcile | OPEN | 等待人工处理 |
 | 61 | [❓needs-human] agentdock 采集快照 6.4 天无法完成 → CP sync_error 常驻使 claim 全量 500，项目 loop 零执行 | OPEN | 等待人工处理 |
@@ -47,3 +48,4 @@
 - 2026-12-06 / 处理 repair:22（PR #22，关联 Issue #12）：合并 CP 基线 21498fc，解决 test_cp_merged_ui.py 与台账冲突；按 GitHub 刷新 32 条 Open Issue 快照。
 - 2026-12-06 / 处理 repair:53（PR #53，关联 Issue #47）：修正 OpenCode 按调用 ID 保留失败终态，并将 child session ID 限定为 output/metadata 字段；补充回归测试。
 - 2026-12-07 / 处理 repair:22（PR #22，关联 Issue #12）：合并 CP 基线 97d9b98，刷新 GitHub 当前 31 条 Open Issue 快照；修复本地/远端台账冲突。
+- 2026-12-09 / 处理 repair:22（PR #22，关联 Issue #12）：按最新 GitHub Open Issues 评审意见补入 Issue #70 并刷新快照，保留每个 Open Issue 的独立行。
