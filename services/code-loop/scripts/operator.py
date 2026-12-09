@@ -149,7 +149,12 @@ else:
 
 
     def cmd_drill(_args):
-        result = run_drill()
+        try:
+            result = run_drill(mode=_args.mode, agent=_args.agent,
+                               model=_args.model, model_budget=_args.budget)
+        except ValueError as exc:
+            print(json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False))
+            return 2
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result['passed'] else 1
 
@@ -168,7 +173,13 @@ else:
         p_rep.add_argument('--execution', required=True)
         p_rep.add_argument('--token', type=int, required=True)
         p_rep.add_argument('--file', required=True)
-        sub.add_parser('drill', help='run isolated built-in Operator scenarios')
+        p_drill = sub.add_parser('drill', help='run isolated built-in Operator scenarios')
+        p_drill.add_argument('--mode', choices=('rule-only', 'model-assisted'),
+                             default='rule-only')
+        p_drill.add_argument('--agent', help='registered agent for model-assisted mode')
+        p_drill.add_argument('--model', help='registered model id for the selected agent')
+        p_drill.add_argument('--budget', type=int,
+                             help='maximum model calls (at least one per scenario)')
         args = parser.parse_args(argv)
         if args.command == 'status':
             cmd_status(args)

@@ -1,10 +1,16 @@
-"""Rule-only Operator drills over isolated dashboard and operator stores."""
+"""Isolated rule-only and model-assisted Operator drills."""
+import subprocess
 import tempfile
 import time
 from pathlib import Path
 
+from .. import agent_runners
 from ..dash import health as dash_health
 from ..dash import store as dash_store
+from ..worker_task_executor import (WorkerTaskExecutor, build_diagnosis_prompt,
+                                    normalize_requested_actions,
+                                    parse_diagnosis_response)
+from ..worker_task_protocol import MAINTENANCE_ACTIONS
 from . import config, face, ingest, store
 
 
@@ -33,6 +39,18 @@ EXPECTED = {
 }
 
 ORG_REPO = 'drill__isolated'
+MODEL_EXPECTED_ACTIONS = {
+    'worker-disconnected': ['service.start_if_missing'],
+    'collection-stale': ['discover.run_once'],
+    'model-unavailable': [],
+}
+
+
+class _DrillAgent:
+    """Runtime adapter whose logs and prompts stay under the drill temp dir."""
+    def __init__(self, home):
+        self.db_path = str(Path(home) / 'worker.sqlite')
+        self.agent_popen_fn = subprocess.Popen
 
 
 def _seed_dashboard_facts(db, facts, now):
@@ -162,9 +180,11 @@ def _record_intents(actions, allowed_actions):
     return receipts
 
 
-def _assertions(name, signals, decisions, diagnosis, actions, intents, allowed):
+def _assertions(name, signals, decisions, diagnosis, actions, intents, allowed,
+                expected_actions=None):
     expected = EXPECTED[name]
     actual_actions = [action.get('verb') for action in actions]
+    expected_actions = expected['actions'] if expected_actions is None else expected_actions
     signal = signals[0] if signals else None
     decision = decisions[0] if decisions else None
     checks = {
@@ -175,7 +195,7 @@ def _assertions(name, signals, decisions, diagnosis, actions, intents, allowed):
         == expected['gate_decision'],
         'diagnosis_matches_expected': diagnosis.get('category')
         == expected['diagnosis'],
-        'actions_match_expected': actual_actions == expected['actions'],
+        'actions_match_expected': actual_actions == expected_actions,
         'actions_are_allowlisted': all(action in allowed for action in actual_actions),
         'action_intents_recorded': len(intents) == len(actions)
         and all(intent['recorded'] for intent in intents),
@@ -184,13 +204,44 @@ def _assertions(name, signals, decisions, diagnosis, actions, intents, allowed):
     return checks
 
 
-def run_drill(now=None):
-    """Run rule-only scenarios against throwaway stores; never dispatch."""
+def _run_model_session(agent, model, scenario, evidence, allowed_actions,
+                       model_budget, home):
+    """Invoke the selected production runner with the production diagnosis prompt."""
+    argv = agent_runners.coordinator_argv(
+        agent, model, task_type='worker.project_diagnose')
+    prompt = build_diagnosis_prompt(evidence, allowed_actions)
+    executor = WorkerTaskExecutor(_DrillAgent(home))
+    task = {'id': 'operator-drill-' + scenario,
+            'task_type': 'worker.project_diagnose'}
+    stdout, _log_path = executor._run_session(
+        task, agent, argv, prompt, str(home))
+    return stdout
+
+
+def run_drill(now=None, mode='rule-only', agent=None, model=None,
+              model_budget=None, model_runner=None):
+    """Run isolated scenarios; model-assisted mode is explicit and dry-run only."""
     now = time.time() if now is None else now
+    if mode not in ('rule-only', 'model-assisted'):
+        raise ValueError('DRILL_MODE_INVALID')
+    if mode == 'model-assisted':
+        if not agent:
+            raise ValueError('MODEL_AGENT_REQUIRED')
+        if model_budget is None:
+            model_budget = len(SCENARIOS)
+        if (isinstance(model_budget, bool) or not isinstance(model_budget, int)
+                or model_budget < len(SCENARIOS) or model_budget > 10):
+            raise ValueError('MODEL_BUDGET_TOO_LOW: expected %s..10 calls'
+                             % len(SCENARIOS))
+        agent, model = agent_runners.validate_coordinator(agent, model)
+    elif agent is not None or model is not None or model_budget is not None:
+        raise ValueError('MODEL_OPTIONS_REQUIRE_MODEL_ASSISTED_MODE')
     results = []
+    model_calls = 0
     with tempfile.TemporaryDirectory(prefix='code-loop-operator-drill-') as home:
         cfg = config.load_operator_config({'operator': {'enabled': True}})
         allowed = set(cfg['maintenance_actions']) | set(face.OPERATOR_VERBS)
+        worker_allowed = set(cfg['maintenance_actions']) & set(MAINTENANCE_ACTIONS)
         for scenario in SCENARIOS:
             facts = scenario['facts']
             scenario_facts = dict(facts)
@@ -208,31 +259,83 @@ def run_drill(now=None):
                     operator, cfg, signals, now=now, home=scenario_home)
                 signal = signals[0] if signals else None
                 decision = decisions[0] if decisions else None
-                diagnosis = _diagnose(signal, decision, scenario_facts, now)
-                actions = _plan_actions(diagnosis, allowed)
-                intents = _record_intents(actions, allowed)
+                expected_actions = None
+                if mode == 'model-assisted':
+                    evidence = {'observed_at': now, 'scenario': scenario['name'],
+                                'facts': facts, 'signals': signals,
+                                'gate_decisions': decisions}
+                    runner = model_runner or _run_model_session
+                    model_calls += 1
+                    try:
+                        if model_runner is None:
+                            response = runner(agent, model, scenario['name'], evidence,
+                                              worker_allowed, model_budget,
+                                              scenario_home)
+                        else:
+                            response = runner(agent, model, scenario['name'], evidence,
+                                              worker_allowed, model_budget)
+                        model_answer = parse_diagnosis_response(response)
+                        diagnosis = {'category': model_answer['category'],
+                                     'summary': model_answer['summary'],
+                                     'findings': model_answer['findings'],
+                                     'evidence': [signal.get('message', '')]
+                                     if signal else []}
+                        requested, rejected = normalize_requested_actions(
+                            model_answer['actions'], worker_allowed)
+                        actions = [{'verb': action_id, 'target': ORG_REPO,
+                                    'detail': 'Model proposed; dry-run only.'}
+                                   for action_id in requested]
+                        intents = _record_intents(actions, worker_allowed)
+                        expected_actions = MODEL_EXPECTED_ACTIONS[scenario['name']]
+                        model_result = {'category': model_answer['category'],
+                                        'summary': model_answer['summary'],
+                                        'rejected_actions': rejected}
+                    except Exception as exc:
+                        diagnosis = {'category': '', 'summary': '', 'findings': [],
+                                     'evidence': []}
+                        actions, intents = [], []
+                        model_result = {'error': '%s: %s'
+                                        % (type(exc).__name__, str(exc)[:300])}
+                else:
+                    diagnosis = _diagnose(signal, decision, scenario_facts, now)
+                    actions = _plan_actions(diagnosis, allowed)
+                    intents = _record_intents(actions, allowed)
                 checks = _assertions(scenario['name'], signals, decisions,
-                                     diagnosis, actions, intents, allowed)
-                results.append({
+                                     diagnosis, actions, intents,
+                                     worker_allowed if mode == 'model-assisted' else allowed,
+                                     expected_actions=expected_actions)
+                result = {
                     'scenario': scenario['name'], 'input': facts,
                     'signals': signals, 'gate_decision': (decision or {}).get('decision'),
                     'gate_decisions': decisions,
                     'diagnosis': diagnosis, 'proposed_actions': actions,
                     'action_intents': intents, 'assertions': checks,
-                })
+                }
+                if mode == 'model-assisted':
+                    result['model_result'] = model_result
+                results.append(result)
             finally:
                 dashboard.close()
                 operator.db.close()
-    return {
-        'mode': 'rule-only',
+    output = {
+        'mode': mode,
         'coverage': {
             'signal_detection': 'dashboard health alert rules plus model sensor fact',
             'signal_gate': 'production operator ingest gate',
-            'diagnosis': 'deterministic rules over observed signals and scenario facts',
-            'action_planning': 'production Operator/worker action allowlists',
+            'diagnosis': ('production worker diagnosis prompt and parser'
+                          if mode == 'model-assisted' else
+                          'deterministic rules over observed signals and scenario facts'),
+            'action_planning': ('production worker maintenance action allowlist'
+                                if mode == 'model-assisted' else
+                                'production Operator/worker action allowlists'),
             'action_execution': 'intent recording only',
         },
-        'model_calls': 0, 'production_actions': 0,
+        'model_calls': model_calls, 'production_actions': 0,
         'passed': all(result['assertions']['passed'] for result in results),
         'scenarios': results,
     }
+    if mode == 'model-assisted':
+        output['model'] = {'agent': agent, 'model': model,
+                           'model_source': 'explicit' if model else 'agent-default',
+                           'budget': model_budget, 'calls': model_calls}
+    return output

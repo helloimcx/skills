@@ -1,4 +1,5 @@
 import sys
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -57,6 +58,75 @@ class OperatorDrillTests(unittest.TestCase):
 
         self.assertFalse(result['passed'])
         self.assertFalse(result['scenarios'][0]['assertions']['signal_matches_expected'])
+
+    def test_model_assisted_mode_uses_selected_model_and_records_actual_calls(self):
+        actions = {
+            'worker-disconnected': ['service.start_if_missing'],
+            'collection-stale': ['discover.run_once'],
+            'model-unavailable': [],
+        }
+        calls = []
+
+        def model_runner(agent, model, scenario, evidence, allowed_actions, budget):
+            calls.append((agent, model, scenario, budget))
+            return json.dumps({
+                'category': drill.EXPECTED[scenario]['diagnosis'],
+                'summary': 'diagnosed ' + scenario,
+                'findings': [{'claim': 'scenario observed', 'evidence': scenario}],
+                'actions': [{'id': action} for action in actions[scenario]],
+            })
+
+        result = drill.run_drill(
+            now=1_800_000_000, mode='model-assisted', agent='opencode',
+            model='openai/test-model', model_budget=3,
+            model_runner=model_runner)
+
+        self.assertTrue(result['passed'], result['scenarios'])
+        self.assertEqual('model-assisted', result['mode'])
+        self.assertEqual({'agent': 'opencode', 'model': 'openai/test-model',
+                          'model_source': 'explicit', 'budget': 3, 'calls': 3},
+                         result['model'])
+        self.assertEqual(3, len(calls))
+        self.assertTrue(all(call[3] == 3 for call in calls))
+        self.assertEqual(0, result['production_actions'])
+        self.assertTrue(all(row['action_intents'] and
+                            all(item['recorded'] for item in row['action_intents'])
+                            for row in result['scenarios'][:2]))
+
+    def test_model_assisted_mode_requires_budget_for_all_scenarios_before_calling(self):
+        calls = []
+        with self.assertRaisesRegex(ValueError, 'MODEL_BUDGET_TOO_LOW'):
+            drill.run_drill(mode='model-assisted', agent='opencode',
+                            model_budget=2,
+                            model_runner=lambda *args: calls.append(args))
+        self.assertEqual([], calls)
+
+    def test_model_assisted_mode_fails_when_model_selects_wrong_action(self):
+        def model_runner(agent, model, scenario, evidence, allowed_actions, budget):
+            return json.dumps({
+                'category': drill.EXPECTED[scenario]['diagnosis'],
+                'summary': 'diagnosed ' + scenario,
+                'findings': [],
+                'actions': [{'id': 'unknown.action'}],
+            })
+
+        result = drill.run_drill(
+            now=1_800_000_000, mode='model-assisted', agent='opencode',
+            model_budget=3, model_runner=model_runner)
+        self.assertFalse(result['passed'])
+        worker = result['scenarios'][0]
+        self.assertEqual([], worker['proposed_actions'])
+        self.assertEqual(['unknown.action'], worker['model_result']['rejected_actions'])
+
+    def test_rule_only_mode_does_not_invoke_model_runner(self):
+        calls = []
+        result = drill.run_drill(
+            now=1_800_000_000,
+            model_runner=lambda *args: calls.append(args))
+        self.assertTrue(result['passed'])
+        self.assertEqual('rule-only', result['mode'])
+        self.assertEqual(0, result['model_calls'])
+        self.assertEqual([], calls)
 
 
 if __name__ == '__main__':
