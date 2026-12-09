@@ -111,7 +111,7 @@ class Harness(unittest.TestCase):
             json.dumps(state), encoding='utf-8')
 
     def fire(self, mode='run', dry_run=True, fail_if_called=False, cfg_over=None,
-            popen_fn=None, which_fn=None):
+            popen_fn=None, which_fn=None, preflight_fn=None, now=NOW):
         if fail_if_called:
             class Boom:
                 def list_issues(self, state='open'):
@@ -120,8 +120,11 @@ class Harness(unittest.TestCase):
         return trigger.run(self.cfg(**(cfg_over or {})), mode=mode, dry_run=dry_run,
                            gitea_factory=lambda p: self.gitea,
                            service_factory=lambda c: self.service,
-                           config_provider=self.provider, now=NOW,
-                           popen_fn=popen_fn, which_fn=which_fn)
+                           config_provider=self.provider, now=now,
+                           popen_fn=popen_fn, which_fn=which_fn,
+                           preflight_fn=preflight_fn or (lambda *_a, **_kw: {
+                               'state': 'READY', 'code': 'PREFLIGHT_READY',
+                               'source': 'test', 'next_step': 'Continue.'}))
 
 
 class ConfigTests(Harness):
@@ -157,12 +160,20 @@ class ConfigTests(Harness):
 
     def test_missing_doc_files_rejected(self):
         (self.tmp / 'prompt.md').unlink()
-        with self.assertRaises(ValueError):
-            trigger.load_triggers(self.cfg())
+        cfg = trigger.load_triggers(self.cfg())
+        result = trigger.preflight_mod.check_local_dependencies(
+            cfg, {'verification': [['python', '-m', 'unittest']]},
+            which_fn=lambda name: '/usr/bin/' + name,
+            module_probe_fn=lambda *args, **kwargs: type('Done', (), {'returncode': 0})())
+        self.assertEqual('PROMPT_INPUT_MISSING', result['code'])
         (self.tmp / 'prompt.md').write_text('entry doc', encoding='utf-8')
         (self.tmp / 'handler.md').unlink()
-        with self.assertRaises(ValueError):
-            trigger.load_triggers(self.cfg())
+        cfg = trigger.load_triggers(self.cfg())
+        result = trigger.preflight_mod.check_local_dependencies(
+            cfg, {'verification': [['python', '-m', 'unittest']]},
+            which_fn=lambda name: '/usr/bin/' + name,
+            module_probe_fn=lambda *args, **kwargs: type('Done', (), {'returncode': 0})())
+        self.assertEqual('PROMPT_INPUT_MISSING', result['code'])
 
     def test_template_placeholders_required(self):
         with self.assertRaises(ValueError):
@@ -175,6 +186,30 @@ class ConfigTests(Harness):
 
 
 class MatchAndStateTests(Harness):
+    def test_preflight_block_does_not_spawn_or_consume_issue_and_recovers(self):
+        self.gitea = FakeGitea([plain_issue(7, '[BUG] gate broken')])
+        blocked = {'state': 'BLOCKED', 'code': 'VERIFY_TOOL_MISSING',
+                   'source': 'verification', 'next_step': 'Install the verifier.'}
+        decision = self.fire(dry_run=False, preflight_fn=lambda *_a, **_kw: blocked,
+                             popen_fn=lambda *a, **kw: self.fail('must not spawn'))
+        self.assertEqual('BLOCKED_PREFLIGHT', decision['event'])
+        self.assertEqual('VERIFY_TOOL_MISSING', decision['preflight']['code'])
+        state = self.read_state()
+        self.assertEqual({}, state['seen'])
+        self.assertEqual(0, state['fired_count'])
+
+        class NoNetwork:
+            def list_issues(self, state='open'):
+                raise AssertionError('backoff should avoid repeating dependency probes')
+        self.gitea = NoNetwork()
+        skipped = self.fire(now=decision['preflight']['next_probe_at'] - 1)
+        self.assertEqual('SKIPPED_PREFLIGHT_BACKOFF', skipped['event'])
+
+        self.gitea = FakeGitea([plain_issue(7, '[BUG] gate broken')])
+        recovered = self.fire(now=decision['preflight']['next_probe_at'], dry_run=True)
+        self.assertEqual('SPAWNED_DRYRUN', recovered['event'])
+        self.assertNotIn('preflight', self.read_state())
+
     def test_first_seen_match_and_persisted_seen(self):
         self.gitea = FakeGitea([plain_issue(7, '[BUG] gate broken')])
         decision = self.fire()
@@ -270,7 +305,8 @@ class GuardTests(Harness):
     def test_not_enabled_blocks_before_network(self):
         self.service = FakeService(enabled=False)
         decision = self.fire(fail_if_called=True)
-        self.assertEqual('SKIPPED_NOT_ENABLED', decision['event'])
+        self.assertEqual('BLOCKED_PREFLIGHT', decision['event'])
+        self.assertEqual('CONTROL_PLANE_DISABLED', decision['preflight']['code'])
 
     def test_unrelated_running_execution_does_not_block_trigger(self):
         self.gitea = FakeGitea([plain_issue(7, '[BUG] x')])
@@ -304,11 +340,12 @@ class GuardTests(Harness):
         self.assertEqual('SKIPPED_DAILY_CAP', self.fire(
             cfg_over={'max_rounds_per_day': 12})['event'])
 
-    def test_api_failure_is_error_and_cursor_untouched(self):
+    def test_api_failure_is_blocked_preflight_and_cursor_untouched(self):
         self.gitea = FakeGitea(RuntimeError('boom'))
         decision = self.fire()
-        self.assertEqual('ERROR', decision['event'])
-        self.assertFalse(decision['ok'])
+        self.assertEqual('BLOCKED_PREFLIGHT', decision['event'])
+        self.assertTrue(decision['ok'])
+        self.assertEqual('PROBE_UNCONFIRMED', decision['preflight']['code'])
         self.assertEqual({}, self.read_state()['seen'])
 
 
@@ -624,16 +661,17 @@ class SpawnTests(Harness):
         self.assertEqual(['/usr/bin/claude', '-p', '--dangerously-skip-permissions'],
                          captured['argv'])
 
-    def test_spawn_failure_is_error_and_advances_cooldown(self):
+    def test_spawn_failure_is_preflight_block_and_does_not_consume_issue(self):
         def popen(*a, **k):
             raise OSError('no such executable')
 
         self.gitea = FakeGitea([plain_issue(7, '[BUG] x')])
         decision = self.fire(dry_run=False, popen_fn=popen)
-        self.assertEqual('ERROR', decision['event'])
+        self.assertEqual('BLOCKED_PREFLIGHT', decision['event'])
         state = self.read_state()
-        self.assertGreaterEqual(state['last_fired'], NOW)
-        self.assertIn('1007', state['seen'])
+        self.assertEqual(0, state['last_fired'])
+        self.assertNotIn('1007', state['seen'])
+        self.assertEqual('UNKNOWN', state['preflight']['state'])
 
 
 class SpawnLogTests(unittest.TestCase):
@@ -715,7 +753,10 @@ class CliTests(Harness):
             code = trigger.main(args,
                                 gitea_factory=lambda p: self.gitea,
                                 service_factory=lambda c: self.service,
-                                config_provider=self.provider, now=NOW, **extra)
+                                config_provider=self.provider, now=NOW,
+                                preflight_fn=lambda *_a, **_kw: {
+                                    'state': 'READY', 'code': 'PREFLIGHT_READY',
+                                    'source': 'test', 'next_step': 'Continue.'}, **extra)
         return code, out.getvalue()
 
     def test_check_prints_single_line_json_exit_zero(self):
