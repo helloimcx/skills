@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -31,6 +32,7 @@ from .cli import resolve_command
 from .cp.github import GitHub
 Gitea = GitHub
 from .cp.service import Service
+from .admission import plan_admission, signature as admission_signature
 
 LOOPS = ("discover", "handler", "reviewer")
 DEFAULT_COMMAND = ["claude", "-p", "--dangerously-skip-permissions"]
@@ -91,6 +93,7 @@ PREPARED_TARGETED_PROMPT_SUFFIX = (
     '再继续。'
     '2) verify → report → publish 后即结束本轮（§8 清理含 worktree={worktree}）。')
 STATE_FILE = "trigger-state.json"
+ADMISSION_STATE_FILE = "admission-state.json"
 LOG_FILE = "trigger-log.jsonl"
 # One prompt file PER ROUND: the file is the spawned session's stdin
 # source, so a shared name lets a later spawn truncate it under an
@@ -386,7 +389,8 @@ def load_triggers(path):
     if not isinstance(cfg, dict):
         raise ValueError('INVALID_CONFIG: root must be an object')
     unknown = set(cfg) - {'loop', 'repo_cwd', 'entry_doc', 'rules_doc', 'rules',
-                          'cooldown_minutes', 'max_rounds_per_day', 'spawn'}
+                          'cooldown_minutes', 'max_rounds_per_day', 'spawn',
+                          'admission'}
     if unknown:
         raise ValueError('INVALID_CONFIG: unknown keys ' + ','.join(sorted(unknown)))
     for key in ('loop', 'repo_cwd', 'entry_doc', 'rules_doc', 'rules'):
@@ -431,6 +435,34 @@ def load_triggers(path):
     if '{rules_doc}' not in template or '{entry_doc}' not in template:
         raise ValueError('INVALID_CONFIG: prompt_template needs both placeholders')
     cfg['spawn'] = {'command': command, 'prompt_template': template}
+    admission = cfg.get('admission', {})
+    if not isinstance(admission, dict) or set(admission) - {
+            'mode', 'max_parallel', 'max_attempts', 'retry_base_seconds',
+            'retry_max_seconds', 'claim_timeout_seconds'}:
+        raise ValueError('INVALID_CONFIG: admission')
+    admission = dict(admission)
+    admission.setdefault('mode', 'off')
+    admission.setdefault('max_parallel', 1)
+    admission.setdefault('max_attempts', 3)
+    admission.setdefault('retry_base_seconds', 30)
+    admission.setdefault('retry_max_seconds', 900)
+    admission.setdefault('claim_timeout_seconds', 60)
+    if admission['mode'] not in ('off', 'shadow', 'enforce'):
+        raise ValueError('INVALID_CONFIG: admission.mode')
+    if admission['mode'] != 'off' and cfg['loop'] not in ('handler', 'reviewer'):
+        raise ValueError('INVALID_CONFIG: admission.loop')
+    for key in ('max_parallel', 'max_attempts', 'claim_timeout_seconds'):
+        value = admission[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError('INVALID_CONFIG: admission.' + key)
+    for key in ('retry_base_seconds', 'retry_max_seconds'):
+        value = admission[key]
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value <= 0):
+            raise ValueError('INVALID_CONFIG: admission.' + key)
+    if admission['retry_max_seconds'] < admission['retry_base_seconds']:
+        raise ValueError('INVALID_CONFIG: admission retry range')
+    cfg['admission'] = admission
     return cfg
 
 
@@ -574,6 +606,241 @@ def _decision(event, matched=None, reason=None, **extra):
     return decision
 
 
+def _load_admission_state(state_dir, service):
+    path = Path(state_dir) / ADMISSION_STATE_FILE
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        state = None
+    if (not isinstance(state, dict) or not isinstance(state.get('history'), dict)
+            or not all(isinstance(row, dict) for row in state.get('history', {}).values())
+            or isinstance(state.get('cursor'), bool)
+            or not isinstance(state.get('cursor'), int) or state['cursor'] < 0):
+        # The first start is a baseline only: enabling an event consumer must
+        # never replay the entire historical READY queue.
+        return {'cursor': service.store.latest_event_id(), 'history': {}}, True
+    return state, False
+
+
+def _save_admission_state(state_dir, state):
+    directory = Path(state_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / ADMISSION_STATE_FILE
+    tmp = path.with_name(path.name + '.tmp.%d' % os.getpid())
+    tmp.write_text(json.dumps(state, ensure_ascii=False, sort_keys=True),
+                   encoding='utf-8')
+    os.replace(tmp, path)
+
+
+def _execution_item_id(service, execution_id):
+    row = service.store.db.execute(
+        'SELECT item_id FROM executions WHERE id=?', (execution_id,)).fetchone()
+    return row['item_id'] if row is not None else None
+
+
+def _active_for_loop(service, loop, now):
+    row = service.store.db.execute(
+        '''SELECT count(*) AS n FROM executions e JOIN work_items w ON w.id=e.item_id
+           WHERE w.kind=? AND e.state IN ('RUNNING','VERIFYING') AND e.expires_at>?''',
+        (loop, now)).fetchone()
+    return int(row['n'])
+
+
+def _scheduled_prompt(cfg, item):
+    key = item['key']
+    if not re.fullmatch(r'(?:(?:issue|review|repair|close):[1-9][0-9]*|gate:[0-9a-f]{12})', key):
+        raise ValueError('ADMISSION_ITEM_KEY_INVALID')
+    prompt = cfg['spawn']['prompt_template'].format(
+        rules_doc=cfg['rules_doc'], entry_doc=cfg['entry_doc'])
+    if cfg['loop'] == 'handler':
+        prompt += HANDLER_DELIVERY_CONTRACT
+    prompt += ('\n本轮由 CP item 事件唤醒。唯一目标工作项是 %s。'
+               '按规则文档执行 claim --loop %s --item %s；若该项已被领取或不可用，'
+               '立即结束，不要改领其他项。\n' % (key, cfg['loop'], key))
+    return prompt
+
+
+def run_admission_once(cfg_path, service_factory=None, config_provider=None,
+                       spawn_fn=None, now=None):
+    """Consume new CP item events and plan or dispatch one task version.
+
+    Shadow mode only writes its local decision cursor/log. Enforced dispatch
+    still delegates claim, leases and fencing to the Control Plane worker.
+    """
+    try:
+        cfg = load_triggers(cfg_path)
+        policy = cfg['admission']
+        if policy['mode'] == 'off':
+            return _decision('ADMISSION_DISABLED', reason='mode off')
+        now = time.time() if now is None else float(now)
+        cp_path = Path(str(cfg_path)).expanduser().resolve().parent / 'control-plane.json'
+        cp_cfg = (config_provider or _load_cp_config)(cp_path, cfg['repo_cwd'])
+        service = (service_factory or (lambda c: Service(c)))(cp_cfg)
+        state_dir = Path(service.status()['state_dir'])
+        lock = _acquire_state_lock(state_dir)
+        try:
+            state, fresh = _load_admission_state(state_dir, service)
+            if fresh:
+                _save_admission_state(state_dir, state)
+                return _decision('ADMISSION_BOOTSTRAPPED', reason='event cursor primed')
+            status = service.status()
+            if not status.get('enabled'):
+                return _decision('ADMISSION_SKIPPED', reason='machine not enabled')
+            if status.get('sync_error') or not status.get('snapshot_fresh'):
+                return _decision('ADMISSION_SKIPPED', reason='CP snapshot is not fresh',
+                                 sync_error=status.get('sync_error'))
+
+            all_items = service.items(cfg['loop'])
+            by_id = {item['id']: item for item in all_items}
+            by_signature = {admission_signature(cfg['loop'], item): item
+                            for item in all_items}
+            by_key_version = {(item['key'], item['version']): item for item in all_items}
+            events = service.store.events_after(state['cursor'], limit=500)
+            event_id = events[-1]['id'] if events else None
+            new_signatures = set()
+            decisions = []
+            for event in events:
+                payload = event.get('payload') or {}
+                kind = event.get('kind')
+                if kind in ('item.created', 'item.revived'):
+                    item = by_id.get(payload.get('id'))
+                    if item is None:
+                        item = by_key_version.get((payload.get('key'), payload.get('version')))
+                    if item is not None:
+                        sig = admission_signature(cfg['loop'], item)
+                        new_signatures.add(sig)
+                        if kind == 'item.revived':
+                            record = state['history'].get(sig, {})
+                            record.pop('retry_suppressed', None)
+                            record.pop('last_failure', None)
+                    else:
+                        decisions.append({'key': payload.get('key'),
+                                          'version': payload.get('version'),
+                                          'event_id': event.get('id'),
+                                          'decision': 'defer',
+                                          'reason': 'event_item_not_current_for_loop'})
+                elif kind == 'execution.claimed':
+                    item_id = payload.get('item_id')
+                    item = by_id.get(item_id)
+                    if item is not None:
+                        record = state['history'].setdefault(
+                            admission_signature(cfg['loop'], item), {'attempts': 0})
+                        record['execution_id'] = payload.get('id')
+                        record['claimed_at'] = event.get('created_at', now)
+                elif kind in ('execution.swept', 'execution.stolen',
+                              'execution.abandoned'):
+                    item_id = _execution_item_id(service, payload.get('id'))
+                    item = by_id.get(item_id)
+                    if item is not None and item['state'] == 'READY':
+                        record = state['history'].setdefault(
+                            admission_signature(cfg['loop'], item), {'attempts': 0})
+                        record['attempts'] = int(record.get('attempts', 0)) + 1
+                        record['last_finished_at'] = event.get('created_at', now)
+                        record['last_failure'] = 'execution_interrupted'
+                        record.pop('retry_suppressed', None)
+                        record.pop('execution_id', None)
+                        record.pop('claimed_at', None)
+                        record.pop('pending_since', None)
+                elif kind == 'execution.derived':
+                    item_id = _execution_item_id(service, payload.get('id'))
+                    item = by_id.get(item_id)
+                    if item is not None:
+                        record = state['history'].get(
+                            admission_signature(cfg['loop'], item), {})
+                        record.pop('execution_id', None)
+                        record.pop('claimed_at', None)
+                        record.pop('pending_since', None)
+                state['cursor'] = max(state['cursor'], int(event['id']))
+
+            # A child with no CP claim has ambiguous evidence: it may be
+            # offline or may have lost a claim/resource race. Stop automatic
+            # redrive for this version until CP emits a revive/interruption;
+            # the legacy cron path remains the recovery floor.
+            for sig, record in state['history'].items():
+                started = record.get('pending_since')
+                if (started is not None and not record.get('execution_id')
+                        and now - started >= policy['claim_timeout_seconds']):
+                    current = by_signature.get(sig)
+                    if current is not None and current['state'] in ('RUNNING', 'VERIFYING'):
+                        record['last_failure'] = 'claim_competition'
+                    else:
+                        record['last_failure'] = 'claim_unconfirmed'
+                    record['retry_suppressed'] = True
+                    record.pop('pending_since', None)
+
+            relevant = [item for item in all_items
+                        if admission_signature(cfg['loop'], item) in new_signatures
+                        or admission_signature(cfg['loop'], item) in state['history']]
+            active = _active_for_loop(service, cfg['loop'], now)
+            plan = plan_admission(
+                relevant, cfg['loop'], state['history'], active,
+                policy['max_parallel'], now=now,
+                retry_base_seconds=policy['retry_base_seconds'],
+                retry_max_seconds=policy['retry_max_seconds'],
+                max_attempts=policy['max_attempts'])
+            for decision in plan['decisions']:
+                history = state['history'].setdefault(
+                    decision['signature'], {'attempts': 0})
+                should_log = (decision['signature'] in new_signatures
+                              or bool(history.get('attempts'))
+                              or (history.get('deferred_at') is not None
+                                  and history.get('last_decision') != decision['reason']))
+                if policy['mode'] == 'shadow' and history.get('shadowed_at') is not None:
+                    should_log = False
+                if should_log:
+                    if policy['mode'] == 'shadow' and decision['decision'] == 'admit':
+                        decision['decision'] = 'shadow_candidate'
+                    decisions.append(decision)
+                history['last_decision'] = decision['reason'] or decision['decision']
+                if decision['reason'] == 'capacity':
+                    state['history'].setdefault(decision['signature'],
+                                                {'attempts': 0})['deferred_at'] = now
+            started = []
+            if policy['mode'] == 'enforce':
+                for item in plan['candidates']:
+                    sig = admission_signature(cfg['loop'], item)
+                    record = state['history'].setdefault(sig, {'attempts': 0})
+                    # Reserve before spawn for at-most-once process launch. A
+                    # missing child claim is recovered after claim_timeout; the
+                    # existing cron path remains the recovery floor.
+                    record['pending_since'] = now
+                    _save_admission_state(state_dir, state)
+                    try:
+                        info = (spawn_fn or spawn_worker)(
+                            cfg, state_dir, _scheduled_prompt(cfg, item), False,
+                            prompt_key='admit-' + re.sub(r'[^A-Za-z0-9_-]', '', sig),
+                            log_path=state_dir / SPAWN_LOG)
+                    except OSError as exc:
+                        record['attempts'] = int(record.get('attempts', 0)) + 1
+                        record['last_finished_at'] = now
+                        record['last_failure'] = 'spawn_failed: ' + str(exc)[:120]
+                        record.pop('pending_since', None)
+                        _save_admission_state(state_dir, state)
+                        started.append({'key': item['key'], 'version': item['version'],
+                                        'failure': 'spawn_failed'})
+                    else:
+                        record.pop('deferred_at', None)
+                        started.append({'key': item['key'], 'version': item['version'],
+                                        'pid': info.get('pid')})
+            if policy['mode'] == 'shadow':
+                for decision in plan['decisions']:
+                    if decision['signature'] in new_signatures:
+                        state['history'].setdefault(decision['signature'],
+                                                    {'attempts': 0})['shadowed_at'] = now
+            _save_admission_state(state_dir, state)
+            result = _decision('ADMISSION_PLANNED', reason=None,
+                               mode=policy['mode'], cursor=state['cursor'],
+                               event_id=event_id, decisions=decisions,
+                               started=started)
+            log_decision(state_dir, now, result)
+            return result
+        finally:
+            _release_state_lock(lock)
+    except Exception as exc:  # noqa: BLE001 — same JSON CLI contract as run()
+        return {'ok': False, 'event': 'ADMISSION_ERROR', 'reason':
+                '%s: %s' % (type(exc).__name__, exc)}
+
+
 def _advance_fire(state, now):
     today = day_key(now)
     state['fired_count'] = state['fired_count'] + 1 if state.get('fired_date') == today else 1
@@ -668,10 +935,41 @@ def main(argv=None, **deps):
     parser.add_argument('--config', required=True, help='machine-local triggers.json')
     sub = parser.add_subparsers(dest='mode', required=True)
     sub.add_parser('check', help='evaluate rules only, never spawn')
+    admission_parser = sub.add_parser(
+        'admit', help='consume durable CP item events using per-project admission policy')
+    admission_parser.add_argument(
+        '--once', action='store_true',
+        help='consume one event batch and exit; default watches until interrupted')
     run_parser = sub.add_parser('run', help='evaluate and spawn when allowed')
     run_parser.add_argument('--dry-run', action='store_true',
                             help='full pipeline without spawning the process')
     args = parser.parse_args(argv)
+    if args.mode == 'admit':
+        if args.once:
+            decision = run_admission_once(args.config, **deps)
+            print(json.dumps(decision, ensure_ascii=False, sort_keys=True))
+            return 0 if decision.get('ok') else 1
+        loop_deps = dict(deps)
+        if 'service_factory' not in loop_deps:
+            service_cache = {}
+
+            def service_factory(cp_cfg):
+                if 'service' not in service_cache:
+                    service_cache['service'] = Service(cp_cfg)
+                return service_cache['service']
+
+            loop_deps['service_factory'] = service_factory
+        try:
+            while True:
+                decision = run_admission_once(args.config, **loop_deps)
+                if (decision.get('event') != 'ADMISSION_PLANNED'
+                        or decision.get('decisions') or decision.get('started')):
+                    print(json.dumps(decision, ensure_ascii=False, sort_keys=True), flush=True)
+                if decision.get('event') == 'ADMISSION_DISABLED':
+                    return 0
+                time.sleep(2)
+        except KeyboardInterrupt:
+            return 0
     decision = run(args.config, mode=args.mode,
                    dry_run=bool(getattr(args, 'dry_run', False)), **deps)
     print(json.dumps(decision, ensure_ascii=False, sort_keys=True))
