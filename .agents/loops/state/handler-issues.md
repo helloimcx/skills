@@ -45,3 +45,4 @@
 - 2026-11-01 / 处理 repair:38（PR #38）：响应 reviewer 对 Clash / Tailscale 文档与修复脚本的变更请求；PR #38 等待发布结果。
 - 2026-11-02 / 处理 repair:38（PR #38）：保留 TLS 校验并将固定站点探测改为非判定性示例，显示 HTTP 状态和传输错误。
 - 2026-12-06 / 处理 repair:53（PR #53，关联 Issue #47）：修正 OpenCode 按调用 ID 保留失败终态，并将 child session ID 限定为 output/metadata 字段；补充回归测试。
+- 2026-12-12 / 处理 Issue #45：现有触发器、Operator 事件消费与 CP 版本/租约各自独立；Issue 未提供参考包、历史基准数据或准入/退避策略值，无法验证安全整合验收，已记录阻塞证据并请求明确首阶段范围。
