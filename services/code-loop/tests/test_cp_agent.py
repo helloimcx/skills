@@ -283,6 +283,19 @@ class AgentGuardTests(unittest.TestCase):
         self.assertIn('CLAIM_UNAVAILABLE', self.ack()[0][2]['fail_reason'])
         self.assertEqual([], self.spawned)
 
+    def test_resource_conflict_is_acked_as_waiting_not_execution_failure(self):
+        self.worker = ScriptedWorker(claim_result={
+            'execution': None, 'item': None,
+            'blocked_by': [{'item_key': 'review:87', 'kind': 'reviewer',
+                            'worker': 'm1/handler', 'state': 'RUNNING',
+                            'resources': ['path:*'], 'expires_at': time.time() + 60,
+                            'stealable': False}]})
+        self.agent.execute(self.command())
+        ack = self.ack()[0][2]
+        self.assertEqual('WAITING', ack['outcome'])
+        self.assertIn('RESOURCE_BUSY', ack['fail_reason'])
+        self.assertEqual([], self.spawned)
+
     def test_claim_transport_failure_is_acked_as_such(self):
         self.worker = ScriptedWorker(
             claim_error=ValueError('CP_SERVER_UNREACHABLE: refused'))

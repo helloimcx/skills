@@ -583,8 +583,56 @@ class Store(CommandStore):
         return [{'item_key': row['item_key'], 'kind': row['kind'],
                  'worker': row['worker'], 'state': row['state'],
                  'resources': json.loads(row['resources']),
-                 'expires_at': row['expires_at'], 'stealable': False}
+                 'expires_at': row['expires_at'], 'stealable': False,
+                 'reason': 'parallel_capacity'}
                 for row in holders]
+
+    def claim_blockers(self, kind, item_id, limit=None, now=None):
+        """Read-only preflight for a directed claim.
+
+        This is a dispatch hint only: ``claim`` repeats every check and takes
+        the resource leases atomically. Missing, stale, or non-READY items
+        return None so the worker can report their normal domain result.
+        """
+        now = time.time() if now is None else now
+        item = self.db.execute(
+            "SELECT * FROM work_items WHERE kind=? AND state='READY' "
+            "AND (id=? OR key=?) ORDER BY priority DESC,created_at,id LIMIT 1",
+            (kind, item_id, item_id)).fetchone()
+        if item is None:
+            return None
+        meta = self.db.execute(
+            "SELECT value FROM meta WHERE key='current_versions'").fetchone()
+        if meta:
+            try:
+                current = json.loads(meta['value'])
+            except (TypeError, ValueError):
+                return None
+            if not isinstance(current, dict) or current.get(item['key']) != item['version']:
+                return None
+        active = self.db.execute('''SELECT e.*, w.resources, w.kind, w.key AS item_key
+            FROM executions e JOIN work_items w ON w.id=e.item_id
+            WHERE e.state IN ('RUNNING','VERIFYING')''').fetchall()
+        capacity = self._capacity_blocked(active, kind, limit, now)
+        if capacity is not None:
+            return capacity
+        resources = json.loads(item['resources'])
+        blockers = []
+        for row in active:
+            if not _conflicts(resources, json.loads(row['resources'])):
+                continue
+            stealable = row['expires_at'] <= now and not self.db.execute(
+                "SELECT 1 FROM outbox WHERE execution_id=? AND state!='SENT'",
+                (row['id'],)).fetchone()
+            if stealable:
+                continue
+            blockers.append({'item_key': row['item_key'], 'kind': row['kind'],
+                             'worker': row['worker'], 'state': row['state'],
+                             'resources': json.loads(row['resources']),
+                             'expires_at': row['expires_at'],
+                             'stealable': row['expires_at'] <= now,
+                             'reason': 'resource_conflict'})
+        return blockers or None
 
     def _record_blocked(self, item_id, blockers, victims):
         """Snapshot the resource-conflict holders for a directed claim that

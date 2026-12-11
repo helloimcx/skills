@@ -389,6 +389,8 @@ class RemoteCoordinatorLoopTests(unittest.TestCase):
         with self.assertRaises(review_round.PrepareError) as caught:
             review_round.RemoteCoordinator(self.worker(blocked), loop='handler').claim(88)
         self.assertEqual(409, caught.exception.status)
+        self.assertEqual('RESOURCE_BUSY', caught.exception.code)
+        self.assertTrue(caught.exception.retryable)
         self.assertIn('issue:250', caught.exception.message)
         self.assertIn('path:*', caught.exception.message)
         self.assertIn('租约至', caught.exception.message)
@@ -399,6 +401,7 @@ class RemoteCoordinatorLoopTests(unittest.TestCase):
         with self.assertRaises(review_round.PrepareError) as caught:
             review_round.RemoteCoordinator(self.worker(blocked), loop='handler').claim(88)
         self.assertEqual(409, caught.exception.status)
+        self.assertFalse(caught.exception.retryable)
         self.assertIn('当前不可领取', caught.exception.message)
 
 

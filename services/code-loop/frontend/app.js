@@ -1243,6 +1243,10 @@ function triggerButton(c){
     return '<button class="btn btn-sm btn-outline-primary" disabled title="' + esc(c.review_scope_note)
       + '">不在评审范围</button>';
   const tr = c.trigger;
+  if (tr && tr.state === 'PENDING' && String(tr.fail_reason || '').startsWith('RESOURCE_BUSY:'))
+    return '<button class="btn btn-sm btn-outline-primary" disabled title="'
+      + esc(triggerHintOf(tr.fail_reason) + '：' + tr.fail_reason)
+      + '">等待资源释放…</button>';
   if (tr && (tr.state === 'PENDING' || tr.state === 'CLAIMED'))
     return '<button class="btn btn-sm btn-outline-primary" disabled title="指令已下发，等待执行机 agent 领取（超时未领自动过期可重试）">排队中…</button>';
   if (tr && tr.state === 'SPAWNED')
@@ -1277,6 +1281,10 @@ function repairButton(c){
     return '<button class="btn btn-sm btn-outline-primary" disabled title="修复会话运行中">修复中…</button>'
       + (c.repair_exec ? ` <a class="verify-link" href="#p=${encodeURIComponent(c.org_repo)}&view=run&exec=${encodeURIComponent(c.repair_exec)}">查看过程 ›</a>` : '');
   const tr = c.repair_trigger;
+  if (tr && tr.state === 'PENDING' && String(tr.fail_reason || '').startsWith('RESOURCE_BUSY:'))
+    return '<button class="btn btn-sm btn-outline-primary" disabled title="'
+      + esc(triggerHintOf(tr.fail_reason) + '：' + tr.fail_reason)
+      + '">等待资源释放…</button>';
   if (tr && (tr.state === 'PENDING' || tr.state === 'CLAIMED'))
     return '<button class="btn btn-sm btn-outline-primary" disabled title="修复指令已下发，等待执行机 agent 领取（超时未领自动过期可重试）">排队中…</button>';
   // 控制面对 base≠项目 base 的 PR 既不派生评审项也不派生 repair 项——同一颗
@@ -1470,6 +1478,7 @@ function renderKanban(){
 // 结果不靠按钮文案记忆：卡片上的「最近一次下发结果」读自项目指令台账
 // （/api/kanban 的 trigger 字段），刷新页面仍在——按钮文案只是即时回执。
 const REVIEW_TRIGGER_HINT = {
+  RESOURCE_BUSY: '资源正由其他执行持有；本轮已排队等待释放，不消耗执行失败额度',
   INVALID_COMMAND: '指令不合法（PR 号或动作名）',
   COMMAND_STATE: '指令状态已被其他事件改变，可直接重试',
   CLAIM_UNAVAILABLE: '领取不到：该 PR 不可领取（进行中 / 已完成 / 处于修复流程）',

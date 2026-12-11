@@ -76,6 +76,7 @@ ACTIONS = {
     'command_dispatch': ('command_state',),
     'command_ack_spawned': ('command_state',),
     'command_ack_failed': ('command_state', 'command_exec'),
+    'command_ack_waiting': ('command_state',),
     'command_sweep': ('command_state', 'command_exec', 'command_attempts',
                       'command_age'),
 }
@@ -389,6 +390,12 @@ RULES = [
     R('caf-03', 'command_ack_failed', 'ALLOW', None,
       '非 CLAIMED/SPAWNED（或认领者不符）一律 CAS 失败 null',
       lambda c: True, fallback=True),
+    R('caw-01', 'command_ack_waiting', 'DERIVE', None,
+      '资源竞争回到 PENDING，返还本次派发 attempt；不记作真实执行失败',
+      lambda c: _is(c, 'command_state', 'CLAIMED')),
+    R('caw-02', 'command_ack_waiting', 'ALLOW', None,
+      '非 CLAIMED（或认领者不符）等待 ack 是 CAS 失败 null',
+      lambda c: True, fallback=True),
     R('cs-01', 'command_sweep', 'ALLOW', None,
       '终态/无指令无事可做',
       lambda c: _is(c, 'command_state', 'NA', 'DONE', 'FAILED', 'EXPIRED')),
@@ -521,13 +528,15 @@ NON_REASON_LITERALS = {
     'COMMAND_TTL': 'fail_reason 字面量（sweep_commands）',
     'COMMAND_UNACKED': 'fail_reason 字面量（sweep_commands）',
     'COMMAND_FAILED': 'fail_reason 字面量（agent 侧）',
+    'RESOURCE_BUSY': '指令的资源等待原因码（可恢复，非执行失败）',
 }
 
 # 纯入参校验——不参与状态裁决（豁免须给理由）。
 INPUT_VALIDATION_EXEMPT = {
     'UNKNOWN_LOOP': 'loop 参数白名单（discover/handler/reviewer）',
     'ITEM_UNKNOWN': '--item 选择器必须命中（错选响亮，不与空轮混淆）',
-    'COMMAND_ACK_OUTCOME': 'ack outcome 只接受 SPAWNED/FAILED',
+    'COMMAND_ACK_OUTCOME': 'ack outcome 只接受 SPAWNED/FAILED/WAITING',
+    'COMMAND_WAIT_REASON_REQUIRED': '等待态必须带可读资源冲突原因',
     'INVALID_COMMAND': '指令动作/编号入参校验',
     'PROGRESS_EXECUTION': 'execution 参数为字符串（unknown execution 变体在规则 pg-01）',
     'PROGRESS_SEQ': 'seq 必须为正整数（幂等键的一半）',
