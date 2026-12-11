@@ -13,6 +13,25 @@ code-loop 的机器本地确定性运行时（服务单元）：Control Plane �
 - 控制面服务和看板采集入口在运行时读取 `CODE_LOOP_HOME` 作为默认数据目录；测试也应隔离 `HOME`、凭据和会话归档。其他组件的导入期默认路径不属于此保证。
 - **远程接入（可选）**：局域网/VPN 内其他开发机可作为 discover/handler/reviewer worker 接入。协调状态单点在服务端（SQLite/BEGIN IMMEDIATE/fencing/租约/outbox 语义零改动），worker 本地执行 worktree 校验、验证命令与 git push，经 TLS（ca 钉扎或 TOFU 指纹）+ 每机器 Bearer token 通信。统一管理（注册/授权/启停/吊销）只走服务端本机 `cp_server.py`，不开网络管理端点。契约与部署见 `skills/code-loop/references/control-plane.md` 远程模式一节。
 
+## Handler/Reviewer 事件准入
+
+`scripts/trigger.py --config <project>/triggers.json admit` 持续消费 CP 的 `item.created` / `item.revived` 事件，并按当前任务 key/version 生成 Handler 或 Reviewer 准入决策。`admit --once` 只消费一个事件批次。机器本地项目配置可增加：
+
+```json
+{
+  "admission": {
+    "mode": "shadow",
+    "max_parallel": 1,
+    "max_attempts": 3,
+    "retry_base_seconds": 30,
+    "retry_max_seconds": 900,
+    "claim_timeout_seconds": 60
+  }
+}
+```
+
+`off` 保持旧定时路径；`shadow` 记录任务版本、候选/拒绝原因与容量证据，只写机器本地游标和决策日志，不 claim、不启动进程、不写 GitHub；`enforce` 按优先级派发定向 worker，并限制并发。CP 明确记录的执行中断会按终态事件时间执行有界指数退避；子进程启动后未观察到 claim 时记为 `claim_unconfirmed`，不把含糊结果算成执行失败或自动重派，现有 cron 轮仍负责恢复。首次启动只设置事件游标，不重放现有队列。CP 的原子 claim、资源锁、租约与 fencing 仍是最终执行门槛；历史 cron 轮继续作为恢复兜底。切换回 `off` 即可回滚。调度状态保存在该项目 CP `state_dir/admission-state.json`。
+
 ## Handler 发布顺序
 
 Handler 把最终改动提交到本地，然后执行 `verify → report → publish`。普通 PR 通过 `create_pr` 或 `edit_pr` 报告；只有 `publish` 在重查 GitHub 原始输入、验证证据和租约后，代表本轮推送验证过的提交并写入 PR。有些旧定时任务或项目入口写着先手动推送，必须改为上述顺序，否则控制面会把提前改变的 PR head 判为 `STALE_INPUT`。外部改动的拒绝规则不变。
@@ -78,14 +97,14 @@ services/code-loop/
 │   ├── agent_runners/        # coding agent 插件注册表（base 接口 + claude/opencode/pi 插件）：身份白名单/模型探测/argv 预设/会话输出解析的唯一源（claude_transcript=claude JSONL，opencode_storage=opencode JSON 存储，pi_transcript=pi JSONL）
 │   ├── cli.py                # 叶子模块：CLI 命令解析（Windows .cmd 桥接），trigger 与插件共用，不 import 任何 codeloop 模块
 │   ├── review_round.py       # 共享预备链：claim(ttl=300) → worktree → bind（唯一执行载体 RemoteCoordinator）
-│   └── trigger.py            # 事件触发实现（规则/冷却/日额/spawn）
+│   └── trigger.py            # 定时门铃与 CP item 事件准入/影子规划
 ├── frontend/                 # 面板前端源码（index.html 壳 + app.css + app.js + vendor/ 第三方库；非 Python 包，serve 按白名单只读，无构建）
 ├── scripts/                  # 只留入口 CLI，路径稳定（薄 skill shim 的 runpy 委托目标）
 │   ├── control_plane.py      # CP JSON CLI（统一动词面 claim/bind/verify/report/publish + status/list/enable/disable + enroll/reconcile；终态由协调器推导，无 finish/heartbeat/recover；--config=协调机进程内，省略=worker 全局文件）
 │   ├── cp_server.py          # CP server 管理 CLI（init/serve/enroll-code/machines/joins/requests/projects）
 │   ├── dashboard.py          # 面板 CLI（collect / serve）
 │   ├── worker_agent.py       # 执行机常驻 agent 入口（接指令；--server/--db 可选）
-│   ├── trigger.py            # 事件触发 CLI（check / run，薄入口委托 codeloop.trigger）
+│   ├── trigger.py            # 事件触发 CLI（check / run / admit，薄入口委托 codeloop.trigger）
 │   ├── register_home.py      # 钉扎写入（见下）
 │   ├── check_ledger.py       # handler 台账反坍缩校验
 │   └── pending_consumption.py  # handler 待消费清单
