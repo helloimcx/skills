@@ -1,6 +1,6 @@
 # handler 处置台账
 
-## 快照表（2026-12-06，全量 Open Issues）
+## 快照表（2026-12-12，全量 Open Issues）
 
 | # | 标题 | 状态 | 理由 |
 |---|------|------|------|
@@ -45,3 +45,4 @@
 - 2026-11-01 / 处理 repair:38（PR #38）：响应 reviewer 对 Clash / Tailscale 文档与修复脚本的变更请求；PR #38 等待发布结果。
 - 2026-11-02 / 处理 repair:38（PR #38）：保留 TLS 校验并将固定站点探测改为非判定性示例，显示 HTTP 状态和传输错误。
 - 2026-12-06 / 处理 repair:53（PR #53，关联 Issue #47）：修正 OpenCode 按调用 ID 保留失败终态，并将 child session ID 限定为 output/metadata 字段；补充回归测试。
+- 2026-12-12 / 处理 Issue #46：在 review/repair 指令派发前检查 CP 资源冲突，资源繁忙时保留可见等待态并跳过到无冲突任务；claim 竞态仍由原子租约处理，WAITING 不消耗失败额度。

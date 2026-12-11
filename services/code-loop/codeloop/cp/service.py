@@ -111,6 +111,26 @@ class Service(CommandLedgerMixin):
         if not self._snapshot_fresh(self.meta('synced_at'), self.meta('sync_error')):
             raise ValueError('SNAPSHOT_UNKNOWN_OR_STALE: sync required')
 
+    def command_claim_blockers(self, action, number, now=None):
+        """Advisory resource check before a review/repair doorbell is sent.
+
+        The eventual worker claim remains authoritative and atomic. A stale
+        snapshot or item that is no longer READY is left to that normal claim
+        path so the dispatcher cannot turn missing work into an endless wait.
+        """
+        targets = {'review_round': ('reviewer', 'review:%d'),
+                   'repair_round': ('handler', 'repair:%d')}
+        target = targets.get(action)
+        if target is None:
+            return None
+        try:
+            self.fresh()
+        except ValueError:
+            return None
+        kind, pattern = target
+        return self.store.claim_blockers(kind, pattern % number,
+                                         self.cfg['max_parallel'], now=now)
+
     def _exam(self):
         """Effective verification/required_checks: the repository exam when the
         observed base commit carries one, the live machine config otherwise."""

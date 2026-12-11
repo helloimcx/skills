@@ -32,6 +32,23 @@ WRITES = {'sync/start', 'claim', 'claim/replayable', 'bind', 'verify', 'report',
           'command_ack', 'command_progress'}
 LOOPS = ('discover', 'handler', 'reviewer')
 
+
+def _resource_wait_reason(blockers):
+    """Stable, dashboard-readable explanation for advisory claim waits."""
+    parts = []
+    for blocker in blockers:
+        resources = ('parallel capacity'
+                     if blocker.get('reason') == 'parallel_capacity'
+                     else ','.join(blocker.get('resources') or []))
+        expiry = blocker.get('expires_at')
+        unlock = ('expired; pending safe reclaim' if blocker.get('stealable')
+                  else 'lease until %s' % time.strftime(
+                      '%Y-%m-%d %H:%M:%S', time.localtime(expiry or 0)))
+        parts.append('%s held by %s (%s; %s)' % (
+            blocker.get('item_key', 'unknown item'),
+            blocker.get('worker', 'unknown worker'), resources, unlock))
+    return ('RESOURCE_BUSY: waiting for ' + '; '.join(parts))[:800]
+
 # How often the per-connection read loop may sit idle before the server pings
 # the agent (server.json ws_ping_seconds); two silent periods close the socket.
 WS_PING_SECONDS = 30
@@ -358,11 +375,15 @@ class CommandDispatcher(CapabilityProjection):
                 continue   # not exposed (anymore) / gone — nothing to dispatch
             registry = self.coordinator.registry()
             try:
-                while True:
-                    pending = service.pending_commands(now=now)
-                    if not pending:
-                        break
-                    command = pending[0]
+                pending = service.pending_commands(now=now)
+                for command in pending:
+                    blockers = service.command_claim_blockers(
+                        command['action'], command['number'], now=now)
+                    if blockers:
+                        service.store.mark_waiting(
+                            command['id'], _resource_wait_reason(blockers))
+                        continue
+                    service.store.clear_wait_reason(command['id'])
                     failed_here = set()
                     sent = False
                     while True:
@@ -404,7 +425,7 @@ class CommandDispatcher(CapabilityProjection):
                         sent = True
                         break
                     if not sent:
-                        break   # this command waits for the next event
+                        break   # this and later commands wait for the next event
             finally:
                 registry.close()
                 service.store.db.close()

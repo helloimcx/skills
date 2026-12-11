@@ -54,6 +54,12 @@ class CommandStore:
         return [dict(r) for r in self.db.execute(
             "SELECT * FROM commands WHERE state='PENDING' ORDER BY created_at, id")]
 
+    def has_resource_waits(self):
+        """Whether a pending command needs a later resource-release scan."""
+        return self.db.execute(
+            "SELECT 1 FROM commands WHERE state='PENDING' "
+            "AND fail_reason LIKE 'RESOURCE_BUSY:%' LIMIT 1").fetchone() is not None
+
     def mark_dispatched(self, command_id, machine, now=None):
         """Atomically hand a PENDING command to one machine — the single-winner
         point when two agents race. Returns the CLAIMED row or None."""
@@ -66,7 +72,7 @@ class CommandStore:
                 return None
             self.db.execute(
                 "UPDATE commands SET state='CLAIMED', claimed_by=?, claimed_at=?, "
-                "attempts=attempts+1 WHERE id=? AND state='PENDING'",
+                "attempts=attempts+1, fail_reason=NULL WHERE id=? AND state='PENDING'",
                 (machine, now, command_id))
             row = dict(self.db.execute('SELECT * FROM commands WHERE id=?',
                                        (command_id,)).fetchone())
@@ -91,18 +97,60 @@ class CommandStore:
             return dict(self.db.execute('SELECT * FROM commands WHERE id=?',
                                         (command_id,)).fetchone())
 
+    def mark_waiting(self, command_id, reason):
+        """Attach a resource-wait explanation without claiming the command.
+
+        The dispatcher calls this only after a read-only resource preflight;
+        the worker still performs the authoritative atomic CP claim. A wait is
+        therefore visible in the command status but consumes no attempt.
+        """
+        if not isinstance(reason, str) or not reason:
+            raise ValueError('COMMAND_WAIT_REASON_REQUIRED')
+        with self.transaction():
+            row = self.db.execute(
+                "SELECT * FROM commands WHERE id=? AND state='PENDING'",
+                (command_id,)).fetchone()
+            if row is None:
+                return None
+            reason = reason[:800]
+            if row['fail_reason'] == reason:
+                return dict(row)
+            self.db.execute('UPDATE commands SET fail_reason=? WHERE id=?',
+                            (reason, command_id))
+            self.event('command.waiting', {'id': command_id, 'reason': reason})
+            return dict(self.db.execute('SELECT * FROM commands WHERE id=?',
+                                        (command_id,)).fetchone())
+
+    def clear_wait_reason(self, command_id):
+        """Drop a stale resource-wait hint once preflight sees availability."""
+        with self.transaction():
+            row = self.db.execute(
+                "SELECT * FROM commands WHERE id=? AND state='PENDING'",
+                (command_id,)).fetchone()
+            if row is None or not (row['fail_reason'] or '').startswith('RESOURCE_BUSY:'):
+                return dict(row) if row is not None else None
+            self.db.execute('UPDATE commands SET fail_reason=NULL WHERE id=?',
+                            (command_id,))
+            self.event('command.wait_released', {'id': command_id})
+            return dict(self.db.execute('SELECT * FROM commands WHERE id=?',
+                                        (command_id,)).fetchone())
+
     def ack_command(self, command_id, machine, outcome, fail_reason=None, now=None,
                     execution=None):
-        """CAS the command from CLAIMED (or SPAWNED, for a post-spawn failure
-        like the liveness watcher's PROCESS_DIED — issue #229) to its terminal
-        machine-reported state. None means the CAS lost (wrong state or
-        claimant) — never retry here. A SPAWNED ack carries the execution it
-        started: that id is how the ledger later learns the round ended (see
-        sweep_commands)."""
+        """CAS a command ack from its current dispatch state.
+
+        WAITING is nonterminal: a resource-claim race returns CLAIMED to
+        PENDING without spending an attempt. FAILED remains terminal; SPAWNED
+        carries the execution id used by sweep_commands to learn the round's
+        end. None means the CAS lost (wrong state or claimant).
+        """
         now = time.time() if now is None else now
         outcome = (outcome or '').upper()
-        if outcome not in ('SPAWNED', 'FAILED'):
-            raise ValueError('COMMAND_ACK_OUTCOME: outcome must be spawned or failed')
+        if outcome not in ('SPAWNED', 'FAILED', 'WAITING'):
+            raise ValueError('COMMAND_ACK_OUTCOME: outcome must be spawned, failed, or waiting')
+        if outcome == 'WAITING' and not (isinstance(fail_reason, str)
+                                         and fail_reason.startswith('RESOURCE_BUSY:')):
+            raise ValueError('COMMAND_WAIT_REASON_REQUIRED: waiting needs RESOURCE_BUSY evidence')
         with self.transaction():
             row = self.db.execute(
                 "SELECT * FROM commands WHERE id=? AND state IN ('CLAIMED','SPAWNED') "
@@ -118,6 +166,18 @@ class CommandStore:
                 self.db.execute(
                     "UPDATE commands SET state='SPAWNED', spawned_at=?, fail_reason=NULL, "
                     "execution=? WHERE id=?", (now, execution, command_id))
+            elif outcome == 'WAITING':
+                # A directed resource claim can lose after dispatcher
+                # preflight. That race is still resolved by the claim's
+                # transaction/fencing, then returned to the visible queue
+                # without spending a real execution-failure attempt.
+                if row['state'] != 'CLAIMED':
+                    return None
+                self.db.execute(
+                    "UPDATE commands SET state='PENDING', claimed_by=NULL, "
+                    "claimed_at=NULL, attempts=max(0,attempts-1), fail_reason=? "
+                    "WHERE id=?",
+                    (fail_reason[:800], command_id))
             else:
                 # A FAILED ack must not overwrite a finished round (issue #235):
                 # a publish landing inside the watcher's 120s confirm window

@@ -148,6 +148,25 @@ class CommandStoreTests(unittest.TestCase):
         self.assertEqual(('FAILED', 'CLAIM_UNAVAILABLE'),
                          (acked['state'], acked['fail_reason']))
 
+    def test_resource_wait_returns_command_to_queue_without_spending_failure_budget(self):
+        row, _ = self.store.enqueue_command('repair_round', 88, now=1000.0)
+        self.store.mark_dispatched(row['id'], 'm1', now=1001.0)
+        with self.assertRaises(ValueError) as caught:
+            self.store.ack_command(row['id'], 'm1', 'WAITING', now=1001.5)
+        self.assertIn('COMMAND_WAIT_REASON_REQUIRED', str(caught.exception))
+        acked = self.store.ack_command(
+            row['id'], 'm1', 'WAITING',
+            fail_reason='RESOURCE_BUSY: repair:88 waits on repair:87 path:services',
+            now=1002.0)
+        self.assertEqual(('PENDING', 0), (acked['state'], acked['attempts']))
+        self.assertIn('RESOURCE_BUSY', acked['fail_reason'])
+        cleared = self.store.clear_wait_reason(row['id'])
+        self.assertIsNone(cleared['fail_reason'])
+        self.assertEqual(1, self.store.sweep_commands(
+            now=2801.0, ttl=1800)['expired'])
+        self.assertEqual('EXPIRED', self.store.latest_command(
+            'repair_round', 88)['state'])
+
     def test_sweep_expires_stale_pending(self):
         row, _ = self.store.enqueue_command('review_round', 88, now=1000.0)
         counts = self.store.sweep_commands(now=1000.0 + 1800, ttl=1800)
@@ -516,6 +535,44 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(('CLAIMED', self.machine['name']), (row['state'],
                                                              row['claimed_by']))
 
+    def test_resource_blocked_command_waits_while_unrelated_work_dispatches(self):
+        held = self.service.store.put_item(
+            'repair:87', 'handler', 'held-v1', {}, ['path:services/foo'])
+        self.service.store.claim('handler', 'holder', ttl=3600, limit=None,
+                                 item_id='repair:87')
+        self.service.store.put_item(
+            'repair:88', 'handler', 'blocked-v1', {}, ['path:services/foo/bar'])
+        self.service.store.put_item(
+            'review:90', 'reviewer', 'clear-v1', {}, ['path:docs'])
+        self.service.set_meta('synced_at', time.time())
+        self.service.set_meta('current_versions', {
+            'repair:87': 'held-v1', 'repair:88': 'blocked-v1',
+            'review:90': 'clear-v1'})
+        blocked, _ = self.service.enqueue_command('repair_round', 88, now=1000.0)
+        clear, _ = self.service.enqueue_command('review_round', 90, now=1001.0)
+        conn = self.connect()
+
+        self.assertEqual(None, self.service.command_claim_blockers(
+            'review_round', 90, now=1002.0))
+        self.assertTrue(self.service.command_claim_blockers(
+            'repair_round', 88, now=1002.0))
+
+        self.assertEqual(1, self.coordinator.dispatcher.dispatch(now=1002.0))
+        pending = self.service.latest_command('repair_round', 88)
+        self.assertEqual(('PENDING', 0), (pending['state'], pending['attempts']))
+        self.assertIn('repair:87', pending['fail_reason'])
+        self.assertEqual('CLAIMED',
+                         self.service.latest_command('review_round', 90)['state'])
+        self.assertEqual([90], [f['command']['number'] for f in conn.sent])
+
+        holder_exec = self.service.store.db.execute(
+            "SELECT id,token FROM executions WHERE item_id=?", (held['id'],)).fetchone()
+        self.service.store.abandon(holder_exec['id'], holder_exec['token'])
+        self.assertEqual(1, self.coordinator.dispatcher.dispatch(now=1003.0))
+        self.assertEqual('CLAIMED',
+                         self.service.latest_command('repair_round', 88)['state'])
+        self.assertEqual([90, 88], [f['command']['number'] for f in conn.sent])
+
     def test_dispatch_frame_carries_spawn_options_when_set(self):
         """agent/model ride along only when present: default rounds keep the
         historical frame byte-identical (old agents never see new keys)."""
@@ -823,6 +880,33 @@ class RepairTickTests(unittest.TestCase):
         self.assertEqual('CLAIMED',
                          self.service.latest_command('review_round', 88)['state'])
         self.assertEqual(1, len(self.conn.sent))
+
+    def test_resource_wait_is_rechecked_after_restart_style_repair_tick(self):
+        import cp_server
+        self.service.store.put_item(
+            'repair:87', 'handler', 'held-v1', {}, ['path:services/foo'])
+        self.service.store.put_item(
+            'repair:88', 'handler', 'ready-v1', {}, ['path:services/foo/bar'])
+        self.service.set_meta('synced_at', time.time())
+        self.service.set_meta('current_versions', {
+            'repair:87': 'held-v1', 'repair:88': 'ready-v1'})
+        holder = self.service.store.claim(
+            'handler', 'holder', ttl=3600, limit=3, item_id='repair:87')
+        command, _ = self.service.enqueue_command('repair_round', 88)
+
+        self.assertEqual(0, self.coordinator.dispatcher.dispatch(now=time.time()))
+        waiting = self.service.latest_command('repair_round', 88)
+        self.assertEqual('PENDING', waiting['state'])
+        self.assertIn('RESOURCE_BUSY', waiting['fail_reason'])
+
+        self.service.store.abandon(holder['id'], holder['token'])
+        # The periodic repair pass wakes persisted resource waits even though
+        # no command timed out or was requeued and no worker reconnected.
+        self.assertEqual(0, cp_server.repair_tick(
+            self.coordinator, {'projects_root': str(self.root / 'projects')}))
+        self.assertEqual('CLAIMED',
+                         self.service.latest_command('repair_round', 88)['state'])
+        self.assertEqual([88], [frame['command']['number'] for frame in self.conn.sent])
 
 
 class ProgressVerbTests(unittest.TestCase):
