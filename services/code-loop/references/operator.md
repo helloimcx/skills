@@ -50,4 +50,10 @@ python scripts/operator.py act --execution <E> --token <T> --verb <verb> [--targ
 
 # 3. 提交本轮总结报告
 python scripts/operator.py report --execution <E> --token <T> --file report.json
+
+# 4. 隔离故障演练（默认纯规则；只记录拟执行意图）
+python scripts/operator.py drill --mode rule-only
+python scripts/operator.py drill --mode model-assisted --agent <agent> [--model <model>] [--budget 3]
 ```
+
+`model-assisted` 必须显式选择已登记的 agent，预算至少覆盖三个内置场景；输出会记录 agent、model、预算和实际调用次数。两种模式都使用临时 SQLite 与动作意图记录器，不会派发生产动作。模型诊断复用 worker task 的生产 prompt、响应解析和维护动作白名单。
