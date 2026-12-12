@@ -77,6 +77,32 @@ python scripts/control_plane.py report --execution <EXECUTION_ID> --token <TOKEN
 python scripts/control_plane.py publish --execution <EXECUTION_ID> --token <TOKEN>
 ```
 
+### 等待前置条件（普通 Issue）
+
+只有可明确验证、暂时阻止普通 Issue 实现的外部前置条件，才使用
+`decision: "BLOCKED"` + `waiting_on`，并附 `action: "comment_issue"` 与该 Issue 的可见说明。
+控制面只有在评论发布回执确认送达后才会记录等待、释放租约并让其他任务正常领取。
+更新 Issue 正文、底座变化或普通评论本身都不会解除等待。条件全部满足后由下一次同步
+重新入队，领取响应携带 `resumed_wait`（来源 execution 与对应条件）。
+
+- `{"kind":"prototype_approval","sha":"<40 字符原型提交 SHA>"}`：SHA 必须是本轮
+  绑定且通过验证的原型提交。提供预览与该 SHA，请维护者确认；不能代替维护者批准。
+  审批只适用于这份原型。恢复后须核对实际实现仍与批准的设计一致；有实质变化要重新审批。
+- `{"kind":"base_file","path":"docs/task-contract.md","sha256":"<已知内容的 64 字符 SHA-256>"}`：
+  仅在已知前置契约的精确路径和预期文本摘要时使用。控制面在观测到的目标分支提交上
+  校验内容；仅关闭依赖 Issue、合并无关 PR 或看到同名但不同内容都不算。不要猜摘要；
+  无法客观描述的阻塞继续使用现有普通 BLOCKED 流程。
+- 不把工作区故障、修 PR、Reviewer 阻塞或普通实现方案描述当作上述产品前置条件。
+
+维护者明确核对对应原型后，由有协调机权限的操作人记录：
+```bash
+python scripts/control_plane.py --config <项目配置> approve-handler-prototype \
+  --execution <等待时的执行 ID> --prototype-sha <人已批准的完整提交 SHA>
+```
+这是协调机本地操作，不是 Worker 动词；普通 GitHub 评论或执行成功不构成审批。
+报告中的 `execution_state=SUCCEEDED` 只说明本轮上报完成；`delivery_state=WAITING`
+表示可见说明已发布且 Issue 已等待。新 PR 仍只以 `create_pr` 的正式回执为准。
+
 ---
 
 ## 3. 非静默红线（Non-Silent Rule）
