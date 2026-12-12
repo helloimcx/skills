@@ -14,6 +14,7 @@ import json
 import re
 import time
 
+from . import handler_wait
 from .runtime import validate_worktree
 
 
@@ -207,7 +208,7 @@ def linked_issues(prs):
 
 
 _ACTION_SCOPE = {'discover': ('create_issue', 'comment_issue', 'close_issue'),
-                 'handler': ('create_pr', 'edit_pr', 'close_issue', 'comment_pr'),
+                 'handler': ('create_pr', 'edit_pr', 'close_issue', 'comment_issue', 'comment_pr'),
                  'reviewer': ('review_comment',)}
 
 _PAYLOAD_FIELDS = {'create_issue': {'title', 'body'}, 'comment_issue': {'number', 'body'},
@@ -275,6 +276,17 @@ def _check_pr_targets(source, action, p, decision):
         raise ValueError('USE_EXISTING_PR')
 
 
+def _check_handler_issue_comment(item, source, result, action, p):
+    if action != 'comment_issue' or item['kind'] != 'handler':
+        return
+    issue = source.get('issue') or {}
+    if (source.get('task') != 'ISSUE_IMPLEMENTATION' or result['decision'] != 'BLOCKED'
+            or not result.get('waiting_on')):
+        raise ValueError('ACTION_DECISION_MISMATCH')
+    if p.get('number') != issue.get('number'):
+        raise ValueError('WRONG_ISSUE_TARGET')
+
+
 def authorize(service, item, source, result):
     validator = getattr(service.platform, 'validate_action', None)
     actions = result.get('actions')
@@ -295,6 +307,7 @@ def authorize(service, item, source, result):
             issue = next((i for i in snapshot['issues'] if i['number'] == p.get('number')), None)
             if issue is None:
                 raise ValueError('ISSUE_REQUIRED_NOT_PR')
+        _check_handler_issue_comment(item, source, result, action, p)
         _check_close_target(service, item, source, action, p, snapshot, issue)
         _check_pr_targets(source, action, p, result['decision'])
 
@@ -357,6 +370,11 @@ def publish_gate(service, e, item, source, result, context=None):
         # BLOCKED visibility comment: judge-and-publish only — by definition
         # there is no verification evidence or push behind a blocked round.
         return
+    if (kind == 'handler' and result['action'] == 'comment_issue'
+            and decision == 'BLOCKED' and result.get('waiting_on')):
+        # A typed wait is parked only after the visibility comment's outbox
+        # receipt is SENT; no implementation verification is implied here.
+        return
     if result['action'] == 'close_issue':
         return _gate_close_issue(service, e, source, result, context)
     if kind == 'reviewer' and decision != 'Approved for manual merge':
@@ -384,7 +402,7 @@ def _require_green_evidence(service, e, context):
 
 # -- report-side validation (kept here so Service.report stays orchestration)
 
-_REPORT_FIELDS = {'decision', 'reviewer', 'summary', 'action', 'payload', 'actions', 'coverage', 'gate'}
+_REPORT_FIELDS = {'decision', 'reviewer', 'summary', 'action', 'payload', 'actions', 'coverage', 'gate', 'waiting_on'}
 _EXPECTED_DECISIONS = {
     'discover': ('CONFIRMED', 'REJECTED', 'NEEDS_MORE_EVIDENCE'),
     'handler': ('APPROVE', 'REQUEST_CHANGES', 'BLOCKED', 'RESOLVED'),
@@ -422,9 +440,12 @@ def _validate_gate_repair(service, item, payload, result, eid):
 
 def _require_independent_reviewer(service, e, item, payload, result):
     action = result.get('action')
+    issue_wait_comment = (action == 'comment_issue' and result['decision'] == 'BLOCKED'
+                          and bool(result.get('waiting_on')))
     handler_self_report = (item['kind'] == 'handler' and (
         (action in ('create_pr', 'edit_pr') and result['decision'] == 'APPROVE')
-        or (result['decision'] == 'BLOCKED' and action in (None, 'comment_pr'))))
+        or (result['decision'] == 'BLOCKED' and action in (None, 'comment_pr'))
+        or issue_wait_comment))
     if not handler_self_report and result['reviewer'] == e['worker']:
         raise ValueError('INDEPENDENT_REVIEW_REQUIRED')
     if item['kind'] != 'reviewer' or not payload.get('pr'):
@@ -531,6 +552,13 @@ def validate_report(service, e, item, payload, eid, result):
     _require_independent_reviewer(service, e, item, payload, result)
     if result['decision'] not in _EXPECTED_DECISIONS[item['kind']]:
         raise ValueError('INVALID_DECISION')
+    handler_wait.validate(result, item, payload, e)
+    if any(c['kind'] == 'prototype_approval' for c in result.get('waiting_on', [])):
+        proofs = service.store.evidence(eid, 'verification')
+        proof = json.loads(proofs[-1]['payload']) if proofs else {}
+        if (not proof.get('passed') or proof.get('head') != e['head']
+                or proof.get('input_version') != e['item_version']):
+            raise ValueError('WAIT_PROTOTYPE_VERIFICATION_REQUIRED')
     _validate_coverage_field(item, result)
     _validate_blocked_visibility(item, payload, result)
     _validate_review_comment_required(service, item, payload, result)

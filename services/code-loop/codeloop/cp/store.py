@@ -106,6 +106,14 @@ class Store(CommandStore):
                 item_version TEXT NOT NULL, created_at REAL NOT NULL,
                 last_seen_at REAL
             );
+            CREATE TABLE IF NOT EXISTS handler_waits (
+                item_key TEXT PRIMARY KEY,
+                execution_id TEXT NOT NULL UNIQUE REFERENCES executions(id),
+                conditions TEXT NOT NULL,
+                approved_at REAL,
+                was_ready INTEGER NOT NULL DEFAULT 0,
+                observed_base TEXT
+            );
             CREATE TABLE IF NOT EXISTS claim_requests (
                 machine_id TEXT NOT NULL, request_id TEXT NOT NULL,
                 fingerprint TEXT NOT NULL, policy TEXT NOT NULL,
@@ -415,6 +423,14 @@ class Store(CommandStore):
                 # Missing/changed/unreadable locks are conservative leftovers.
                 continue
 
+    def claim_delivery(self, execution):
+        if execution is None:
+            return None
+        item = self.db.execute('SELECT payload FROM work_items WHERE id=?',
+                               (execution['item_id'],)).fetchone()
+        resume = json.loads(item['payload']).get('resumed_wait')
+        return dict(execution, resumed_wait=resume) if resume else execution
+
     def claim_replay(self, request):
         machine_id, request_id, fingerprint = request
         row = self.db.execute(
@@ -703,7 +719,16 @@ class Store(CommandStore):
         resources = json.loads(self.db.execute('SELECT resources FROM work_items WHERE id=?',
                                                (row['item_id'],)).fetchone()['resources'])
         self.db.execute("UPDATE executions SET state='SUCCEEDED' WHERE id=?", (execution,))
-        self.db.execute("UPDATE work_items SET state='SUCCEEDED' WHERE id=?", (row['item_id'],))
+        wait = result.get('waiting_on')
+        item_state = 'BLOCKED' if wait else 'SUCCEEDED'
+        self.db.execute("UPDATE work_items SET state=? WHERE id=?", (item_state, row['item_id']))
+        if wait:
+            key = self.db.execute('SELECT key FROM work_items WHERE id=?', (row['item_id'],)).fetchone()['key']
+            self.db.execute('''INSERT INTO handler_waits(item_key,execution_id,conditions)
+                VALUES (?,?,?) ON CONFLICT(item_key) DO UPDATE SET execution_id=excluded.execution_id,
+                conditions=excluded.conditions,approved_at=NULL,was_ready=0,observed_base=NULL''', (key, execution, _json(wait)))
+            self.db.execute("UPDATE work_items SET state='CANCELLED' WHERE key=? AND state='READY'", (key,))
+            self.event('handler_wait.parked', {'key': key, 'execution': execution, 'conditions': wait})
         self.db.execute('DELETE FROM leases WHERE execution_id=?', (execution,))
         self.event('execution.derived', {'id': execution, 'state': 'SUCCEEDED'})
         return resources
