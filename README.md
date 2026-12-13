@@ -14,6 +14,7 @@ This repository contains a collection of Agent Skills compatible with [skills.sh
 | `d2-diagrams` | 根据自然语言描述生成 D2 架构图、流程图、ERD、UML 类图与序列图 | `npx skills add helloimcx/skills --skill d2-diagrams` |
 | `github-arch-analyzer` | 分析 GitHub 项目架构并输出结构化中文技术文档 | `npx skills add helloimcx/skills --skill github-arch-analyzer` |
 | `clash-tailscale-coexist` | 彻底根治 Clash (Mihomo/TUN) 与 Tailscale 路由打架、DNS投毒与 Happy Eyeballs IPv6 黑洞冲突 | `npx skills add helloimcx/skills --skill clash-tailscale-coexist` |
+| `architecture-diagram` | 高质量可编辑 SVG 架构图、Mermaid 时序图与流程图，包含视觉规范及渲染验证闭环 | `npx skills add helloimcx/skills --skill architecture-diagram` |
 
 ## Services Overview
 

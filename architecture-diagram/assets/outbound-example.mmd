@@ -1,0 +1,36 @@
+sequenceDiagram
+    autonumber
+    actor U as User / App
+    participant B as Backend
+    participant A as Agent
+    participant M as MCP Server
+    participant D as Call Box
+    participant V as Voice LLM
+    participant P as Callee
+    U->>B: Create task
+    B->>A: Dispatch task
+    A->>M: dial(device, number)
+    M->>B: Execute command
+    B->>D: WebSocket command
+    D-->>B: Accepted
+    B-->>M: Command accepted
+    M-->>A: call_id, accepted
+    D->>P: Dial via SIM
+    alt Connected
+        D-->>B: CALL_CONNECTED
+        D->>V: Open media session
+        loop Real-time conversation
+            P->>D: Audio
+            D->>V: Audio stream
+            V-->>D: Reply audio
+            D-->>P: Reply audio
+        end
+        D-->>B: CALL_ENDED
+        V-->>B: Structured result
+        B-->>A: Call result event
+    else Failed or rejected
+        D-->>B: CALL_FAILED
+        B-->>A: Failure event
+    end
+    A->>B: Update task result
+    B-->>U: Notify result
