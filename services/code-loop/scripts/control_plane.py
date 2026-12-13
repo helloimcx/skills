@@ -88,6 +88,9 @@ def parser():
     q = sub.add_parser("reconcile")
     q.add_argument("--operation", required=True)
     q.add_argument("--receipt-file", required=True)
+    q = sub.add_parser("approve-handler-prototype")
+    q.add_argument("--execution", required=True)
+    q.add_argument("--prototype-sha", required=True)
     sub.add_parser("doctor")
     return p
 
@@ -155,6 +158,10 @@ def _pre_config_command(args):
 
 
 def _service_command(service, args):
+    if args.command == "approve-handler-prototype":
+        if not args.config or not isinstance(service, Service):
+            raise ValueError("WAIT_APPROVAL_OPERATOR_ONLY: use --config on the coordinator")
+        return service.approve_handler_prototype(args.execution, args.prototype_sha)
     if args.command == "sync":
         if args.wait_seconds is None:
             return service.sync()

@@ -440,6 +440,14 @@ DOCUMENTED_CODES = {
     'DEVELOPER_CANNOT_ACCEPT_OWN_PR': '开发者不得验收自己开发的 PR',
     'INVALID_DECISION': '判定动词必须在角色期望集内',
     'BLOCKED_VISIBILITY_REQUIRED': 'BLOCKED 冲突解必须带可见性评论（非静默红线）',
+    'WAIT_ONLY_FOR_BLOCKED_ISSUE_WITHOUT_PUBLICATION': '结构化等待只用于普通 Handler Issue 的 BLOCKED 报告，且不接受批量动作或 gate 字段',
+    'WAIT_VISIBILITY_REQUIRED': '结构化等待必须附带发往关联 Issue 的说明评论',
+    'WAIT_CONDITIONS_INVALID': '等待条件限一至五项且必须采用已知结构',
+    'WAIT_CONDITIONS_DUPLICATE': '同一前置条件不得重复登记',
+    'WAIT_PROTOTYPE_HEAD_MISMATCH': '待批原型必须精确匹配该轮绑定提交',
+    'WAIT_PROTOTYPE_VERIFICATION_REQUIRED': '原型需要本轮针对相同提交和输入版本通过的验证',
+    'WAIT_BASE_FILE_INVALID': '依赖证据必须指定相对仓库路径和精确 SHA-256',
+    'WAIT_APPROVAL_MISMATCH': '协调机只能确认仍匹配等待执行 ID 与原型 SHA 的原型',
     'COVERAGE_REQUIRED': 'Approved for manual merge 必带覆盖度核算',
     'COVERAGE_INCOMPLETE': 'Approved 判词的覆盖度必须 ok=true',
     # 绑定/验证的载荷与平台事实
@@ -447,7 +455,7 @@ DOCUMENTED_CODES = {
     'POST_MERGE_BASE_SHA_MISMATCH': 'POST_MERGE_VERIFY 绑定 head 必须等于 base_sha',
     'ORIGINAL_PR_BRANCH_REQUIRED': '普通 handler PR 任务必须登记原 PR 分支',
     # 发布闸门（gate.py）与载荷/平台面
-    'ROLE_ACTION_FORBIDDEN': '动作必须落在角色白名单内（六动词面）',
+    'ROLE_ACTION_FORBIDDEN': '动作必须落在角色白名单内',
     'ACTION_DECISION_MISMATCH': '动作与判定组合必须匹配',
     'INVALID_PAYLOAD': '发布载荷形状校验',
     'INVALID_PUBLICATION_PAYLOAD': '发布载荷形状校验（细项）',
@@ -455,6 +463,7 @@ DOCUMENTED_CODES = {
     'INVALID_PUBLICATION_TEXT': '发布载荷文本校验',
     'USE_EXISTING_PR': '已有可用 PR 时不得另开新 PR',
     'WRONG_PR_TARGET': 'PR 目标不符（base/分支钉扎）',
+    'WRONG_ISSUE_TARGET': 'Issue 评论目标必须是本轮认领的 Issue',
     'ISSUE_NOT_OPEN': '目标 Issue 必须开放',
     'ISSUE_REQUIRED_NOT_PR': '该动作只接受 Issue 目标',
     'CLOSE_EVIDENCE_REQUIRED': '兜底关闭需要独立完整性证据',
@@ -567,7 +576,7 @@ def disposition_for(message):
 
 _CP_DIR = Path(__file__).resolve().parent
 REVIEW_PATH = _CP_DIR / 'state_space_review.json'
-_SCAN_FILES = ('store.py', 'service.py', 'command_store.py', 'commands.py', 'gate.py')
+_SCAN_FILES = ('store.py', 'service.py', 'command_store.py', 'commands.py', 'gate.py', 'handler_wait.py')
 
 
 def build():
