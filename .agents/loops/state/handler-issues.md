@@ -1,9 +1,10 @@
 # handler 处置台账
 
-## 快照表（2026-12-07，全量 Open Issues）
+## 快照表（2026-12-14，全量 Open Issues）
 
 | # | 标题 | 状态 | 理由 |
 |---|------|------|------|
+| 70 | [❓needs-human] [code-loop][Reviewer] review:285 连续两日报告被 INDEPENDENT_REVIEW_REQUIRED 拒发 — 真实 worker 身份与独立审查门禁死锁 | OPEN | 等待后续 Handler 轮 |
 | 63 | [❓needs-human] agentdock PR #306 被基线沙箱 public-egress 卡死 — 本机 HTTPS 到 1.1.1.1 超时（非 PR 缺陷） | OPEN | 等待后续 Handler 轮 |
 | 62 | [❓needs-human] outbox 3cb00a SENDING 未决：review:32 的 Changes requested 评论未发布，需人工 reconcile | OPEN | 等待后续 Handler 轮 |
 | 61 | [❓needs-human] agentdock 采集快照 6.4 天无法完成 → CP sync_error 常驻使 claim 全量 500，项目 loop 零执行 | OPEN | 等待后续 Handler 轮 |
@@ -15,13 +16,13 @@
 | 50 | [code-loop][P2] 区分可执行开发队列与候选想法并展示积压口径 | OPEN | 等待后续 Handler 轮 |
 | 49 | [code-loop][P1] 增加任务依赖预检与阻塞条件恢复后的有界重试 | OPEN | 等待后续 Handler 轮 |
 | 48 | [code-loop][P1] 修复 PR repair worktree 占用后的安全恢复与重复派发 | OPEN | 等待后续 Handler 轮 |
-| 47 | [code-loop][P1] 排查并修复 Handler 原生子任务完成证据识别失败 | OPEN | 等待后续 Handler 轮 |
 | 46 | [code-loop][P1] 避免冲突资源任务同时派发并区分领取竞争与失败 | OPEN | 等待后续 Handler 轮 |
 | 45 | [code-loop][P1] 增加可影子验证的事件驱动任务调度与有界重试 | OPEN | 等待后续 Handler 轮 |
 | 44 | [code-loop][P1] 实现可追溯的成效 Dashboard 和任务链路 | OPEN | 等待后续 Handler 轮 |
 | 43 | [code-loop][P1] 建立按项目可追溯的成效统计与产出归因数据接口 | OPEN | 等待后续 Handler 轮 |
 | 42 | [code-loop][P1] 为执行与调度建立可追溯的生命周期和结果事件 | OPEN | 等待后续 Handler 轮 |
 | 41 | [❓needs-human] loop_stall 默认阈值 7.5h 与每日自动化节奏不匹配 — handler/discover 每日误报并空耗 Operator 轮次 | OPEN | 等待后续 Handler 轮 |
+| 39 | [❓needs-human] collect_stale 每 75 分钟周期性复现 — 缺少周期采集调度，Operator 只能反复 collect_refresh | OPEN | 等待后续 Handler 轮 |
 | 30 | [❓needs-human] [code-loop][Operator] 报告无法终态化，actions 校验回归导致 Operator 轮永久 RUNNING | OPEN | 等待后续 Handler 轮 |
 | 29 | [❓needs-human] [code-loop][Operator] discover 定时循环因 Codex 用量额度超限失败，两个项目 discover 已停滞约 42 小时 | OPEN | 等待后续 Handler 轮 |
 | 27 | [vibe-coding][P2] 按项目实际能力约束架构文档同步与 lint:arch 门禁 | OPEN | 等待后续 Handler 轮 |
@@ -46,3 +47,4 @@
 - 2026-11-05 / 处理 repair:11：合并最新 main 并解决台账 add/add 冲突；按 GitHub Open Issues 更新快照。
 - 2026-12-06 / 处理 repair:53（PR #53，关联 Issue #47）：修正 OpenCode 按调用 ID 保留失败终态，并将 child session ID 限定为 output/metadata 字段；补充回归测试。
 - 2026-12-07 / 处理 repair:11（PR #11）：合并最新 origin/main 并协调 Dashboard 内外层采集锁；保留 timeout、result-file 与 serving precompute，定向回归 RED/GREEN。
+- 2026-12-08 / 处理 repair:69（PR #69）：结构化等待必须先发布关联 Issue 评论，收到发布回执后才挂起任务并释放租约；补充目标与交付顺序回归测试。

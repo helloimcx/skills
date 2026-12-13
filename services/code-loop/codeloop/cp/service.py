@@ -18,7 +18,7 @@ from .report_coverage import coverage_line, validate_coverage
 from .runtime import EXAM_PATH, default_worker, git, resolve_verification, run_checks, run_gate_commands, validate_worktree, version
 from .task_version import has_pull_request_source, task_version
 from .store import Store
-from . import baseline, exam, observer
+from . import baseline, exam, handler_wait, observer
 
 
 def dump(value):
@@ -461,6 +461,7 @@ class Service(CommandLedgerMixin):
             previous_snapshot = self.meta('snapshot')
             previous_synced_at = self.meta('synced_at', 0)
             items = self.derive(snapshot)
+            waits_ready = handler_wait.observe(self.store.db, self.platform, snapshot)
             repair_events, outbox_sources_to_remember = self._repair_event_candidates(
                 previous_snapshot, snapshot, previous_synced_at)
             with self.store.transaction():
@@ -478,9 +479,28 @@ class Service(CommandLedgerMixin):
                 # blocked 历史与派生决策同事务同事实（issue #280）
                 cooldowns = self._blocked_cooldowns()
                 self._log_cooldown_flips(cooldowns)
+                waits = {w['item_key']: w for w in self.store.db.execute('SELECT * FROM handler_waits')}
                 for key, kind, v, payload, resources, priority in items:
+                    wait = waits.get(key)
+                    if wait is not None:
+                        ready = wait['execution_id'] in waits_ready
+                        observed_base = snapshot['base_sha'] if ready else None
+                        if ready != bool(wait['was_ready']) or wait['observed_base'] != observed_base:
+                            self.store.db.execute('UPDATE handler_waits SET was_ready=?,observed_base=? '
+                                                  'WHERE item_key=?', (int(ready), observed_base, key))
+                        if ready != bool(wait['was_ready']):
+                            self.store.event('handler_wait.resumed' if ready else 'handler_wait.reblocked',
+                                             {'key': key, 'execution': wait['execution_id']})
+                        if not ready:
+                            continue
+                        resumed = {'execution': wait['execution_id'],
+                                   'conditions': json.loads(wait['conditions'])}
+                        payload = dict(payload, resumed_wait=resumed)
+                        # The earlier BLOCKED item stays historical; resume is
+                        # a new item version with the exact approval context.
+                        v = task_version(payload, policy)
                     self._mint(key, kind, v, payload, resources, priority,
-                               cooldowns, current, previous_versions, policy)
+                               cooldowns if wait is None else {}, current, previous_versions, policy)
                 for event in repair_events:
                     self.store.event_with_sources(
                         'pr.handler_repair_needed', event['payload'],
@@ -640,9 +660,10 @@ class Service(CommandLedgerMixin):
             self.sync()
         self._check_claim_item(item_id)
         self._prepare_claim()
-        return self.store.claim(loop, worker,
-                                self.cfg['lease_seconds'] if ttl is None else ttl,
-                                self.cfg['max_parallel'], item_id)
+        execution = self.store.claim(loop, worker,
+                                     self.cfg['lease_seconds'] if ttl is None else ttl,
+                                     self.cfg['max_parallel'], item_id)
+        return self.store.claim_delivery(execution)
 
     def remote_claim(self, loop, worker, item_id, ttl, request=None):
         """Never fetch GitHub facts in the request thread."""
@@ -676,7 +697,7 @@ class Service(CommandLedgerMixin):
                     'blocked_by': self.store.last_blocked}
         item = dict(self.store.db.execute('SELECT * FROM work_items WHERE id=?',
                                          (execution['item_id'],)).fetchone())
-        return {'execution': execution, 'item': item, 'policy': policy}
+        return {'execution': self.store.claim_delivery(execution), 'item': item, 'policy': policy}
 
     def claim_raw(self, loop, worker=None, item_id=None, ttl=None):
         """In-process response has the same shape as the remote protocol."""
@@ -893,8 +914,13 @@ class Service(CommandLedgerMixin):
         # D1: a report that requested no publication IS the round's last step —
         # the terminal state derives from the delivered facts, no finish ritual.
         if not (result.get('action') or result.get('actions')) and self.store.derive_terminal(eid) is not None:
+            if result.get('waiting_on'):
+                return dict(result, execution_state='SUCCEEDED', delivery_state='WAITING')
             return dict(result, execution_state='SUCCEEDED')
         return dict(result, execution_state='ACTIVE')
+
+    def approve_handler_prototype(self, execution_id, prototype_sha):
+        return handler_wait.approve(self.store, execution_id, prototype_sha)
 
     def _validate_report(self, result, e, item, payload):
         if not isinstance(result, dict) or set(result) - {'decision', 'reviewer', 'summary', 'action', 'payload', 'coverage'}:
@@ -1034,6 +1060,11 @@ class Service(CommandLedgerMixin):
             p['body'] = ('Decision: ' + {'BLOCKED': 'Blocked'}[result['decision']]
                          + '\nHead: ' + source['pr']['head']['sha']
                          + '\nBase: ' + source['base_sha'] + '\n' + result['summary'] + '\n' + p.get('body', ''))
+        if action == 'comment_issue' and result.get('waiting_on'):
+            # Make the prerequisites visible in the durable GitHub record,
+            # including when the caller's prose is brief.
+            p['body'] = ('Decision: Blocked\nWaiting on: ' + dump(result['waiting_on'])
+                         + '\n' + result['summary'] + '\n' + p.get('body', ''))
         self._exam_guard(action, source, p)
         if 'body' in p:
             # Identity signature: human-readable line on top, machine marker at
