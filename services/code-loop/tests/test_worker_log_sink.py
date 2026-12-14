@@ -138,6 +138,48 @@ executor._run_session({'id':'task-1','task_type':'pr.repair'}, 'claude',
                 time.sleep(0.05)
             self.assertTrue(child_done.exists(), 'background output must remain drainable')
 
+    def test_double_forked_setsid_child_can_outlive_recorded_supervisor(self):
+        """A PID/session/pipe observation is not a process-tree completion proof."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            changed = root / 'worktree' / 'late-write'
+            changed.parent.mkdir()
+            supervisor_done = root / 'supervisor.done'
+            child = ("import os,time; pid=os.fork(); "
+                     "os._exit(0) if pid else None; "
+                     "os.setsid(); pid=os.fork(); os._exit(0) if pid else None; "
+                     "os.environ.clear(); fd=os.open(os.devnull,os.O_RDWR); "
+                     "[os.dup2(fd,n) for n in (0,1,2)]; time.sleep(0.8); "
+                     "open(" + repr(str(changed)) + ",'w').write('late'); os._exit(0)")
+            launch = '''import pathlib,sys
+from codeloop.worker_task_supervisor import _run
+root=pathlib.Path(sys.argv[1])
+status=_run({'log_path':str(root/'task.log'),'cwd':str(root/'worktree'),
+ 'argv':[sys.executable,'-c',sys.argv[2]],'env':None,'prompt':'',
+ 'execution_id':'exec-1','agent_name':'claude','timeout':5})
+(root/'supervisor.done').write_text(str(status))
+'''
+            proc = subprocess.Popen(
+                [sys.executable, '-c', launch, str(root), child],
+                cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 6
+                while not supervisor_done.exists() and time.monotonic() < deadline:
+                    if proc.poll() is not None and not supervisor_done.exists():
+                        self.fail('supervisor exited without recording its outcome')
+                    time.sleep(0.02)
+                self.assertTrue(supervisor_done.exists())
+                self.assertEqual('0', supervisor_done.read_text())
+                self.assertFalse(changed.exists(), 'detached writer should still be pending')
+                deadline = time.monotonic() + 5
+                while not changed.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual('late', changed.read_text())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
     def test_large_prompt_timeout_when_runtime_does_not_read_stdin(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

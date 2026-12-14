@@ -34,10 +34,11 @@ _SESSION_ID = re.compile(r'\bses_[A-Za-z0-9_-]+\b')
 class WorkerTaskExecutionError(RuntimeError):
     """A failure after a PR claim carries its fencing token for release."""
 
-    def __init__(self, message, execution_id=None, token=None):
+    def __init__(self, message, execution_id=None, token=None, quarantine=False):
         super().__init__(message)
         self.execution_id = execution_id
         self.token = token
+        self.quarantine = bool(quarantine)
 
 
 class WindowsMaintenanceAdapter:
@@ -773,8 +774,6 @@ class WorkerTaskExecutor:
                 execution_id=prepared['execution'], token=prepared['token'],
                 worktree=prepared['worktree'])
         except Exception as exc:
-            review_round.remove_worktree_quietly(
-                cfg, prepared.get('worktree'), self.agent.git_fn)
             safe_task = _SAFE_ID.sub('_', str(task['id']))[:80] or 'task'
             log_path = (Path(self.agent.db_path).expanduser().with_name('worker-task-logs')
                         / (safe_task + '.log'))
@@ -783,7 +782,8 @@ class WorkerTaskExecutor:
             raise WorkerTaskExecutionError(
                 '%s: task=%s; execution=%s; log=%s'
                 % (reason, safe_task, prepared['execution'], log_path),
-                prepared.get('execution'), prepared.get('token')) from None
+                prepared.get('execution'), prepared.get('token'),
+                quarantine=True) from None
         session_id = self._coordinator_session_id(stdout)
         handler_call = self._native_handler_call(stdout, agent_name, prepared['execution'])
         evidence_state = handler_call['status']
@@ -794,7 +794,7 @@ class WorkerTaskExecutor:
             raise WorkerTaskExecutionError(
                 '%s: reason=%s; task=%s; execution=%s; log=%s'
                 % (code, evidence_state, safe_task, prepared['execution'], log_path),
-                prepared.get('execution'), prepared.get('token'))
+                prepared.get('execution'), prepared.get('token'), quarantine=True)
         try:
             handler_execution = coordinator.worker.execution_status(
                 prepared['execution'])
@@ -802,19 +802,20 @@ class WorkerTaskExecutor:
             raise WorkerTaskExecutionError(
                 'HANDLER_EXECUTION_STATUS_UNAVAILABLE: %s'
                 % type(exc).__name__,
-                prepared.get('execution'), prepared.get('token')) from None
+                prepared.get('execution'), prepared.get('token'),
+                quarantine=True) from None
         if handler_execution and (not isinstance(handler_execution, dict)
                                   or handler_execution.get('id') != prepared['execution']):
             raise WorkerTaskExecutionError(
                 'HANDLER_EXECUTION_MISMATCH: prepared execution does not match response',
-                prepared.get('execution'), prepared.get('token'))
+                prepared.get('execution'), prepared.get('token'), quarantine=True)
         if not handler_execution or handler_execution.get('state') != 'SUCCEEDED':
             state = (handler_execution or {}).get('state', 'MISSING')
             if state not in ('RUNNING', 'FAILED', 'BLOCKED', 'CANCELLED', 'MISSING'):
                 state = 'UNKNOWN'
             raise WorkerTaskExecutionError(
                 'HANDLER_EXECUTION_NOT_SUCCEEDED: state=%s' % state,
-                prepared.get('execution'), prepared.get('token'))
+                prepared.get('execution'), prepared.get('token'), quarantine=True)
         return {'summary': 'Handler tool completed and CP execution succeeded.',
                 'execution_id': prepared['execution'],
                 'session_id': session_id,
