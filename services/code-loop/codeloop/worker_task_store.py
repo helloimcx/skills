@@ -10,7 +10,7 @@ import time
 
 
 class WorkerTaskRunStore:
-    LIVE = ('STARTING', 'RUNNING')
+    LIVE = ('STARTING', 'RUNNING', 'QUARANTINED')
 
     def __init__(self, path):
         self.path = Path(path).expanduser().resolve()
@@ -96,9 +96,39 @@ class WorkerTaskRunStore:
     def active_runs(self):
         with self._lock:
             rows = self.db.execute(
-                "SELECT * FROM worker_task_runs WHERE state IN ('STARTING','RUNNING') "
+                "SELECT * FROM worker_task_runs WHERE state IN "
+                "('STARTING','RUNNING','QUARANTINED') "
                 'ORDER BY created_at,command_id').fetchall()
             return [self._decode(row) for row in rows]
+
+    def quarantine(self, command_id, reason, now=None):
+        """Keep an uncertain run active until an operator resolves its process tree."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError('WORKER_TASK_QUARANTINE_REASON_INVALID')
+        now = time.time() if now is None else now
+        with self._lock:
+            cur = self.db.execute(
+                "UPDATE worker_task_runs SET state='QUARANTINED',fail_reason=?,"
+                'updated_at=? WHERE command_id=? AND state IN (\'STARTING\',\'RUNNING\')',
+                (reason.strip(), now, command_id))
+            if cur.rowcount != 1:
+                return None
+            return self.get(command_id)
+
+    def resolve_quarantine(self, command_id, evidence, now=None):
+        """Record an operator's process-tree check before releasing the task."""
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise ValueError('WORKER_TASK_RESOLUTION_EVIDENCE_REQUIRED')
+        now = time.time() if now is None else now
+        reason = 'OPERATOR_RESOLVED_AFTER_PROCESS_TREE_CHECK: ' + evidence.strip()
+        with self._lock:
+            cur = self.db.execute(
+                "UPDATE worker_task_runs SET state='FAILED',fail_reason=?,updated_at=? "
+                "WHERE command_id=? AND state='QUARANTINED'",
+                (reason, now, command_id))
+            if cur.rowcount != 1:
+                return None
+            return self.get(command_id)
 
     def update(self, command_id, state, *, session_id=None, execution_id=None,
                claim_token=None, runtime_pid=None, log_path=None, result=None,

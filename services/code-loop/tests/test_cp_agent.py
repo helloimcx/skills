@@ -196,23 +196,80 @@ class AgentGuardTests(unittest.TestCase):
                          (report['state'], report['execution_id'], report['token']))
         task_store.close()
 
-    def test_worker_restart_fails_orphaned_task_without_rerunning_it(self):
+    def test_worker_restart_quarantines_orphan_without_rerunning_or_cleanup(self):
         from codeloop.worker_task_store import WorkerTaskRunStore
         task_store = WorkerTaskRunStore(self.root / 'worker-tasks.sqlite')
         task_store.begin('task-orphan', 'pr.repair', 'a__b', now=self.agent.clock())
         task_store.update('task-orphan', 'RUNNING', execution_id='exec-1',
                           claim_token=7, runtime_pid=2345,
+                          worktree=str(self.root / 'worktree'),
                           fail_reason=None, now=self.agent.clock())
         self.agent.worker_task_store_factory = lambda: task_store
         self.agent.pid_alive_fn = lambda pid: False
+        spawned_threads = []
 
-        self.agent._recover_worker_tasks()
+        class CapturedThread:
+            def __init__(self, target, args, daemon=True):
+                self.target, self.args = target, args
 
-        self.assertEqual('FAILED', task_store.get('task-orphan')['state'])
+            def start(self):
+                spawned_threads.append(self)
+
+        self.agent.worker_task_thread_factory = CapturedThread
+        removed = []
+        original_remove = review_round.remove_worktree_quietly
+        review_round.remove_worktree_quietly = lambda *args, **kwargs: removed.append(args)
+        try:
+            self.agent._recover_worker_tasks()
+        finally:
+            review_round.remove_worktree_quietly = original_remove
+
+        self.assertEqual('QUARANTINED', task_store.get('task-orphan')['state'])
+        self.assertEqual([], removed)
+        self.assertEqual(1, len(spawned_threads))
+        self.assertEqual('_watch_quarantined_worker_task',
+                         spawned_threads[0].target.__name__)
         report = [call for call in self.client.calls
                   if call[1] == '/api/v1/worker-tasks/report'][-1][2]
-        self.assertEqual(('FAILED', 'exec-1', 7),
+        self.assertEqual(('RUNNING', 'exec-1', 7),
                          (report['state'], report['execution_id'], report['token']))
+        self.assertIn('QUARANTINED', report['result']['summary'])
+        task_store.close()
+
+    def test_spawned_runtime_failure_is_quarantined_not_released(self):
+        from codeloop.worker_task_store import WorkerTaskRunStore
+        from codeloop.worker_task_executor import WorkerTaskExecutionError
+        task_store = WorkerTaskRunStore(self.root / 'worker-tasks.sqlite')
+        task_store.begin('task-failed-runtime', 'pr.repair', 'a__b', now=self.agent.clock())
+        task_store.update('task-failed-runtime', 'RUNNING', execution_id='exec-2',
+                          claim_token=8, worktree=str(self.root / 'worktree'),
+                          runtime_pid=3456, now=self.agent.clock())
+        self.agent.worker_task_store_factory = lambda: task_store
+
+        class CapturedThread:
+            def __init__(self, target, args, daemon=True):
+                self.target, self.args = target, args
+
+            def start(self):
+                return None
+
+        self.agent.worker_task_thread_factory = CapturedThread
+
+        def failed_runtime(_task):
+            raise WorkerTaskExecutionError('runtime failed', 'exec-2', 8,
+                                           quarantine=True)
+
+        self.agent.worker_task_executor = failed_runtime
+        self.agent._run_worker_task({'id': 'task-failed-runtime'})
+
+        self.assertEqual('QUARANTINED', task_store.get('task-failed-runtime')['state'])
+        reports = [call[2] for call in self.client.calls
+                   if call[1] == '/api/v1/worker-tasks/report']
+        self.assertEqual(['RUNNING', 'RUNNING'],
+                         [report['state'] for report in reports])
+        self.assertEqual(('exec-2', 8),
+                         (reports[-1]['execution_id'], reports[-1]['token']))
+        self.assertIn('QUARANTINED', reports[-1]['result']['summary'])
         task_store.close()
 
     def test_prepared_claim_is_journaled_before_runtime_spawn(self):

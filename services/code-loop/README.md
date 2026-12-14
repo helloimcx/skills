@@ -99,6 +99,28 @@ CP sync 只对新观察到的 changes-requested review / merge conflict 写 `pr.
 
 Worker 的 `~/.code-loop/control-plane.json` 可设置 `coordinator_agent` / `coordinator_model` 作为机器默认，也可在 `projects.<org__repo>` 中覆盖；Dashboard 项目注册记录可覆盖 Coordinator runtime/model。`maintenance.scheduler_tasks.discover` 与 `maintenance.services.worker_agent` 是可选精确目标登记。当前固定 scheduler/service adapter 仅支持 Windows Task Scheduler / Windows service；其他平台会报告未知或拒绝相应动作，不会退化成 shell 命令。配置细节见 [Operator 契约](../../code-loop/references/operator.md#worker-coordinator-配置)。
 
+### PR repair 运行进程、租约与恢复边界
+
+`WorkerTaskRunStore.runtime_pid` 只标识 WorkerAgent 启动的 supervisor，不是整个进程树的句柄。POSIX 的 `start_new_session` / `killpg` 只能覆盖仍留在该 session/process group 的后代；`setsid()`、双重 fork、环境清除或重定向 stdout 都可能逃逸。Windows 当前使用 detached/new-process-group 标志并只对直接 supervisor 调用 `kill()`；尚未使用 Job Object。stdout EOF、supervisor/Coordinator 退出、PID 不存在、WorkerAgent 退出，以及 XPC service 退出均不单独证明后代已结束。
+
+恢复按可证明程度处理：
+
+| 观察到的状态 | WorkerAgent 行为 | worktree / CP 行为 |
+| --- | --- | --- |
+| 运行中且本机 journal 有记录 | 每 60 秒报告 `RUNNING` | CP 校验 execution/token/item 后续租 Handler claim；task 与 worktree 保持活动 |
+| WorkerAgent 重启后，记录的 supervisor PID 仍存活 | 继续观察并续租 | 不重跑 task，不创建第二个 worktree |
+| 已启动的 Coordinator 失败、超时或 Handler 子任务结果无法确认 | 标记 `QUARANTINED` 并继续续租 | 不自动释放 claim 或清理 worktree |
+| PID 已消失、身份缺失或 watcher 无法启动 | 标记本机 `QUARANTINED`；远端 task 继续 `RUNNING` 并续租 | 不删 worktree、不释放 claim；等待主机操作人核实进程树并显式协调 |
+| 有效 Handler `verify/report/publish` 完成 | task 正常返回终态 | fencing token 只允许当前 execution 写 CP；正常完成路径回收 worktree |
+
+quarantine 是保守恢复状态，不代表进程还活着或已停止。它防止自动失败回报触发 claim 释放，也防止仅凭 supervisor PID 删除 worktree；没有无人值守的“猜测后代已结束”恢复。操作人必须在承载 WorkerAgent 的主机核对进程与文件活动后，才可运行 `python services/code-loop/scripts/resolve_worker_task.py --task <task-id> --confirm-process-tree-stopped --evidence "<主机进程核验结果>"`。脚本仅接受 QUARANTINED PR repair；先把带 fencing token 的 FAILED 报告交给 CP（由 CP 释放匹配 claim），再更新本机 journal，保留 worktree 供检查。不能只 `kill` 已记录 PID。若操作人不在或无法判定，保留隔离状态并升级处理。
+
+Worker task 的 `RUNNING` 不是独立的 CP fencing。它只在请求包含匹配的 execution/token、item key 与已领取 machine task 时续租对应 Handler claim。token 让旧 execution 的 CP `verify/report/publish` 在被替换后失败；它不会拦截任意子进程对本机文件的写入，也不会 fencing 任意直接 Git 命令。Handler 必须继续遵守“仅 CP publish 可推送”的契约。断网或 CP 不可达期间无法续租；超过租期后 CP 可按既有 lease 规则重新分配，因此旧进程的直接文件/Git side effect 仍是残余风险，需人工查证与处置。
+
+平台边界：当前 supervisor 是跨 Windows/POSIX 的基础进程管理，并非强隔离。macOS 原生进程组只提供 best effort，XPC 生命周期不提供后代终止证明；Linux 本实现也未将任务放入 cgroup。要求强制结束整棵树时，应由部署选择并验证可提供该保证的外部边界（例如 Windows Job Object、Linux cgroup、一次性 VM 或获授权的远程 worker）；这些是可选隔离策略，不要求购买额外机器，也不会被当前代码假称已启用。WorkerAgent/runtime 接口和任务 envelope 保持原样；旧 worker 可处理相同 task envelope，但持续续租 quarantine 依赖本轮新增的 WorkerAgent 心跳逻辑。
+
+回归覆盖包括继承 stdout 的后台写入、WorkerAgent 被杀后 runtime 继续运行、以及 macOS/POSIX 上清环境、`setsid`、双重 fork、重定向全部标准流后仍在 supervisor 退出后写 worktree；该隔离场景用于证明为什么 PID/EOF 不能当作完成证据，不是宣称启用了强隔离。
+
 ## dashboard UI 原型机制（2026-09-17 引入，借鉴 ai_quality_analysis `design/`）
 
 **硬规则：任何 dashboard UI 改动，必须先改/先出 `prototypes/` 下的可点击原型，经用户确认后，

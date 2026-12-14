@@ -1,21 +1,23 @@
 # handler 处置台账
 
-## 快照表（2026-12-06，全量 Open Issues）
+## 快照表（2026-12-15，全量 Open Issues）
 
 | # | 标题 | 状态 | 理由 |
 |---|------|------|------|
+| 76 | [❓needs-human] outbox d2acaaeb SENDING 未决：PR #73 的 review 评论（Changes requested）未发布，execution bd8aa937 卡 RUNNING，需人工 reconcile | OPEN | 等待后续 Handler 轮 |
+| 75 | [❓needs-human] outbox b865d5ae UNKNOWN 未决：PR #54 的 edit_pr（分支推送+正文更新）未发布，execution 07e89248 卡 RUNNING，需人工 reconcile | OPEN | 等待后续 Handler 轮 |
+| 70 | [❓needs-human] [code-loop][Reviewer] review:285 连续两日报告被 INDEPENDENT_REVIEW_REQUIRED 拒发 — 真实 worker 身份与独立审查门禁死锁 | OPEN | 等待后续 Handler 轮 |
 | 63 | [❓needs-human] agentdock PR #306 被基线沙箱 public-egress 卡死 — 本机 HTTPS 到 1.1.1.1 超时（非 PR 缺陷） | OPEN | 等待后续 Handler 轮 |
 | 62 | [❓needs-human] outbox 3cb00a SENDING 未决：review:32 的 Changes requested 评论未发布，需人工 reconcile | OPEN | 等待后续 Handler 轮 |
 | 61 | [❓needs-human] agentdock 采集快照 6.4 天无法完成 → CP sync_error 常驻使 claim 全量 500，项目 loop 零执行 | OPEN | 等待后续 Handler 轮 |
 | 60 | [❓needs-human] [code-loop][P2] dashboard 判词解析把 READY_FOR_MERGE 评论误判为 Blocked（子串命中标识符 ButlerBlockedReason）— 假 pr_blocked 告警空耗 Operator 轮次 | OPEN | 等待后续 Handler 轮 |
 | 59 | [❓needs-human] [code-loop][Handler] 分片 PR 的 repair 轮同因 BLOCKED 空转 — handler.md §5 强制 Fixes #N 与部分交付用 Refs 冲突（PR #285 停滞 7 天） | OPEN | 等待后续 Handler 轮 |
 | 55 | [❓needs-human] Operator 并发槽 limit=3 静默丢弃超额告警（TypeError → item CANCELLED），已丢过 120.4h 的 collect 告警 | OPEN | 等待后续 Handler 轮 |
-| 52 | [code-loop][P1] 设计 PR repair 运行进程的生命周期与安全恢复 | OPEN | 等待后续 Handler 轮 |
+| 52 | [code-loop][P1] 设计 PR repair 运行进程的生命周期与安全恢复 | OPEN | 本轮加入不确定进程树隔离与人工恢复 |
 | 51 | [code-loop] 提升交付效率与成效可观测性：工作总览 | OPEN | 等待后续 Handler 轮 |
 | 50 | [code-loop][P2] 区分可执行开发队列与候选想法并展示积压口径 | OPEN | 等待后续 Handler 轮 |
 | 49 | [code-loop][P1] 增加任务依赖预检与阻塞条件恢复后的有界重试 | OPEN | 等待后续 Handler 轮 |
 | 48 | [code-loop][P1] 修复 PR repair worktree 占用后的安全恢复与重复派发 | OPEN | 等待后续 Handler 轮 |
-| 47 | [code-loop][P1] 排查并修复 Handler 原生子任务完成证据识别失败 | OPEN | 等待后续 Handler 轮 |
 | 46 | [code-loop][P1] 避免冲突资源任务同时派发并区分领取竞争与失败 | OPEN | 等待后续 Handler 轮 |
 | 45 | [code-loop][P1] 增加可影子验证的事件驱动任务调度与有界重试 | OPEN | 等待后续 Handler 轮 |
 | 44 | [code-loop][P1] 实现可追溯的成效 Dashboard 和任务链路 | OPEN | 等待后续 Handler 轮 |
@@ -46,3 +48,4 @@
 - 2026-11-02 / 处理 repair:38（PR #38）：保留 TLS 校验并将固定站点探测改为非判定性示例，显示 HTTP 状态和传输错误。
 - 2026-12-06 / 处理 repair:53（PR #53，关联 Issue #47）：修正 OpenCode 按调用 ID 保留失败终态，并将 child session ID 限定为 output/metadata 字段；补充回归测试。
 - 2026-12-08 / 处理 repair:69（PR #69）：结构化等待必须先发布关联 Issue 评论，收到发布回执后才挂起任务并释放租约；补充目标与交付顺序回归测试。
+- 2026-12-15 / 处理 Issue #52（execution 0e4ea7209d8f42b4a8448bcd6fe9c6a4）：WorkerAgent 重启或 Coordinator 失败时将结果不确定的进程树隔离，保留 worktree 并续租 fenced claim；增加显式主机核验恢复命令、POSIX 双 fork/setsid 隔离复现与运行边界说明。

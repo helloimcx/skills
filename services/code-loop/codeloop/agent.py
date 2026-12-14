@@ -466,6 +466,33 @@ class WorkerAgent(SpawnWatchMixin):
         if record is not None:
             self._report_worker_task(task_id, 'RUNNING',
                                      execution_id=execution_id, token=token)
+            self._start_worker_task_heartbeat(record)
+
+    def _start_worker_task_heartbeat(self, record):
+        try:
+            thread = self.worker_task_thread_factory(
+                target=self._watch_live_worker_task, args=(record,), daemon=True)
+            thread.start()
+        except Exception as exc:
+            print(json.dumps({'ok': False, 'code': 'WORKER_TASK_HEARTBEAT_START_FAILED',
+                              'task': record.get('command_id'),
+                              'message': type(exc).__name__}), flush=True)
+            self._quarantine_recovered_worker_task(
+                record, 'could not start the active runtime lease heartbeat')
+
+    def _watch_live_worker_task(self, record):
+        while True:
+            current = self._local_task_store().get(record['command_id'])
+            if current is None or current.get('state') != 'RUNNING':
+                return
+            time.sleep(60.0)
+            current = self._local_task_store().get(record['command_id'])
+            if current is None or current.get('state') != 'RUNNING':
+                return
+            self._report_worker_task(
+                record['command_id'], 'RUNNING',
+                execution_id=current.get('execution_id'),
+                token=current.get('claim_token'))
 
     def _receive_worker_task(self, command):
         task_id = command.get('id') if isinstance(command, dict) else None
@@ -486,8 +513,11 @@ class WorkerAgent(SpawnWatchMixin):
                                   % (type(exc).__name__, exc)}), flush=True)
             return
         if not created:
+            state = record['state']
+            if state == 'QUARANTINED':
+                state = 'RUNNING'
             self._report_worker_task(
-                task['id'], record['state'], session_id=record.get('session_id'),
+                task['id'], state, session_id=record.get('session_id'),
                 execution_id=record.get('execution_id'),
                 token=record.get('claim_token'), result=record.get('result'),
                 fail_reason=record.get('fail_reason'))
@@ -529,6 +559,15 @@ class WorkerAgent(SpawnWatchMixin):
             reason = '%s: %s' % (type(exc).__name__, exc)
             execution_id = getattr(exc, 'execution_id', None)
             token = getattr(exc, 'token', None)
+            if (getattr(exc, 'quarantine', False) and execution_id
+                    and token is not None):
+                current = run_store.get(task['id']) or record
+                current['execution_id'] = execution_id
+                current['claim_token'] = token
+                self._quarantine_recovered_worker_task(
+                    dict(current, command_id=task['id']),
+                    'runtime failed after spawn; process-tree completion is unproven')
+                return
             failed = run_store.update(task['id'], 'FAILED',
                                       execution_id=execution_id,
                                       claim_token=token,
@@ -541,10 +580,11 @@ class WorkerAgent(SpawnWatchMixin):
     def _recover_worker_tasks(self):
         """Reconcile local RUNNING records before accepting new commands.
 
-        A detached CLI may outlive a WorkerAgent restart. Keep its task fenced
-        while that PID is alive; after it exits, report the result as uncertain
-        rather than launching a duplicate session or replaying a maintenance
-        action whose side effect may already have happened.
+        A detached runtime may leave descendants after its recorded supervisor
+        exits. PID liveness is therefore only a reason to keep waiting, never
+        proof that the process tree ended. If its result cannot be recovered,
+        quarantine the task, retain its worktree, and keep renewing its CP
+        execution lease until a host operator establishes a safe resolution.
         """
         if self._task_recovery_started:
             return
@@ -558,6 +598,9 @@ class WorkerAgent(SpawnWatchMixin):
             return
         for record in active:
             pid = record.get('runtime_pid')
+            if record.get('state') == 'QUARANTINED':
+                self._start_quarantine_watch(record)
+                continue
             if pid and self.pid_alive_fn(pid):
                 try:
                     thread = self.worker_task_thread_factory(
@@ -565,45 +608,64 @@ class WorkerAgent(SpawnWatchMixin):
                         args=(record,), daemon=True)
                     thread.start()
                 except Exception:
-                    self._fail_recovered_worker_task(record)
+                    self._quarantine_recovered_worker_task(
+                        record, 'could not start runtime watcher after WorkerAgent restart')
             else:
-                self._fail_recovered_worker_task(record)
+                self._quarantine_recovered_worker_task(
+                    record, 'runtime completion is unproven after WorkerAgent restart')
 
     def _watch_recovered_worker_task(self, record):
         while self.pid_alive_fn(record['runtime_pid']):
-            time.sleep(5.0)
-        self._fail_recovered_worker_task(record)
+            self._report_worker_task(
+                record['command_id'], 'RUNNING',
+                execution_id=record.get('execution_id'),
+                token=record.get('claim_token'))
+            time.sleep(60.0)
+        self._quarantine_recovered_worker_task(
+            record, 'recorded supervisor exited; descendant completion is unproven')
 
-    def _fail_recovered_worker_task(self, record):
-        reason = 'WORKER_RESTART_DURING_TASK: runtime outcome is uncertain; '
-        if record.get('runtime_pid'):
-            reason += 'runtime process exited after the WorkerAgent restarted'
-        else:
-            reason += 'no runtime process identity was recorded'
-        failed = self._local_task_store().update(
-            record['command_id'], 'FAILED',
-            execution_id=record.get('execution_id'),
-            claim_token=record.get('claim_token'), fail_reason=reason,
-            now=self.clock())
-        if failed is None:
+    def _quarantine_recovered_worker_task(self, record, detail):
+        reason = 'WORKER_RESTART_QUARANTINED: ' + detail
+        quarantined = self._local_task_store().quarantine(
+            record['command_id'], reason, now=self.clock())
+        if quarantined is None:
+            quarantined = self._local_task_store().get(record['command_id'])
+        if quarantined is None or quarantined.get('state') != 'QUARANTINED':
             return
-        if record.get('log_path'):
-            try:
-                Path(record['log_path']).with_suffix('.prompt').unlink()
-            except OSError:
-                pass
-        if record.get('worktree') and record.get('project'):
-            try:
-                row = self._task_registration(record['project'], require_handler=False)
-                cfg = self.cfg_factory(record['project'], row)
-                review_round.remove_worktree_quietly(
-                    cfg, record['worktree'], self.git_fn)
-            except Exception:
-                pass  # dirty worktrees remain for a human to inspect
         self._report_worker_task(
-            record['command_id'], 'FAILED', session_id=record.get('session_id'),
+            record['command_id'], 'RUNNING', session_id=record.get('session_id'),
             execution_id=record.get('execution_id'), token=record.get('claim_token'),
+            result={'summary': reason, 'worktree': record.get('worktree')},
             fail_reason=reason)
+        self._start_quarantine_watch(quarantined)
+
+    def _start_quarantine_watch(self, record):
+        try:
+            thread = self.worker_task_thread_factory(
+                target=self._watch_quarantined_worker_task,
+                args=(record,), daemon=True)
+            thread.start()
+        except Exception as exc:
+            print(json.dumps({'ok': False, 'code': 'WORKER_TASK_QUARANTINE_WATCH_FAILED',
+                              'task': record.get('command_id'),
+                              'message': type(exc).__name__}), flush=True)
+
+    def _watch_quarantined_worker_task(self, record):
+        store = self._local_task_store()
+        while True:
+            current = store.get(record['command_id'])
+            if current is None or current.get('state') != 'QUARANTINED':
+                return
+            self._report_worker_task(
+                record['command_id'], 'RUNNING',
+                session_id=current.get('session_id'),
+                execution_id=current.get('execution_id'),
+                token=current.get('claim_token'),
+                result={'summary': current.get('fail_reason') or
+                        'QUARANTINED: runtime process tree requires operator resolution',
+                        'worktree': current.get('worktree')},
+                fail_reason=current.get('fail_reason'))
+            time.sleep(60.0)
 
     def _execute_worker_task_body(self, task):
         from .worker_task_executor import WorkerTaskExecutor

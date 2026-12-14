@@ -132,6 +132,91 @@ class WorkerTaskReportTests(unittest.TestCase):
                                 'token': 5}, self.machine, now=1002)
         self.assertEqual('INVALID_REQUEST', caught.exception.code)
 
+    def test_running_pr_repair_report_renews_the_fenced_handler_claim(self):
+        repair, _ = self.registry.worker_tasks.enqueue(
+            'pr.repair', target_machine_id=self.machine['id'], project='org__repo',
+            payload={'number': 42}, source_event_id='pr:42', now=1000)
+        self.registry.worker_tasks.mark_dispatched(repair['id'], self.machine['id'], now=1001)
+
+        class StoreHandle:
+            def __init__(self):
+                self.closed = False
+                self.db = self
+                self.renewed = []
+
+            def close(self):
+                self.closed = True
+
+            def guard(self, execution, token):
+                return {'item_id': 'item-42'}
+
+            def execute(self, sql, args):
+                row = type('Row', (), {'__getitem__': lambda self, key: 'repair:42'})()
+                return type('Cursor', (), {'fetchone': lambda self: row})()
+
+            def renew(self, execution, token, ttl):
+                self.renewed.append((execution, token, ttl))
+
+        class ProjectService:
+            def __init__(self):
+                self.store = StoreHandle()
+                self.cfg = {'lease_seconds': 7200}
+
+        service = ProjectService()
+
+        class Coordinator:
+            def __init__(self):
+                self.projects = []
+
+            def service_for(self, project):
+                self.projects.append(project)
+                return service
+
+        coordinator = Coordinator()
+        running = server._invoke_worker_task_report(
+            self.registry,
+            {'task': repair['id'], 'state': 'RUNNING',
+             'execution_id': 'exec-42', 'token': 17},
+            self.machine, now=1002, coordinator=coordinator)
+
+        self.assertEqual('RUNNING', running['state'])
+        self.assertEqual(['org__repo'], coordinator.projects)
+        self.assertEqual([('exec-42', 17, 7200)], service.store.renewed)
+        self.assertTrue(service.store.closed)
+
+    def test_running_pr_repair_rejects_stale_claim_before_task_report(self):
+        repair, _ = self.registry.worker_tasks.enqueue(
+            'pr.repair', target_machine_id=self.machine['id'], project='org__repo',
+            payload={'number': 42}, source_event_id='pr:42', now=1000)
+        self.registry.worker_tasks.mark_dispatched(repair['id'], self.machine['id'], now=1001)
+
+        class ProjectService:
+            def __init__(self):
+                class StoreHandle:
+                    db = None
+
+                    def close(self):
+                        pass
+
+                    def guard(self, execution, token):
+                        raise ValueError('execution is fenced')
+
+                self.store = StoreHandle()
+
+        class Coordinator:
+            def service_for(self, project):
+                return ProjectService()
+
+        with self.assertRaises(ProtocolError) as caught:
+            server._invoke_worker_task_report(
+                self.registry,
+                {'task': repair['id'], 'state': 'RUNNING',
+                 'execution_id': 'exec-stale', 'token': 1},
+                self.machine, now=1002, coordinator=Coordinator())
+        self.assertEqual('CLAIM_NOT_ACTIVE', caught.exception.code)
+        self.assertEqual('CLAIMED', self.registry.worker_tasks.get(
+            repair['id'])['state'])
+
     def test_active_executions_is_scoped_to_the_requested_loop(self):
         db = sqlite3.connect(':memory:')
         db.row_factory = sqlite3.Row
