@@ -34,10 +34,12 @@ class PrepareError(Exception):
     """A round that cannot be prepared, refusing with an HTTP-shaped status
     and an operator-readable message (the UI surfaces it verbatim)."""
 
-    def __init__(self, status, message):
+    def __init__(self, status, message, code=None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.code = code
+        self.retryable = code == 'RESOURCE_BUSY'
 
 
 def cp_config(row, collect_root, org_repo):
@@ -83,7 +85,8 @@ def _claim_unavailable(item_key, blocked_by):
         res = ','.join(b.get('resources') or [])
         parts.append('%s（%s，%s，持 %s，%s）'
                      % (b.get('item_key'), b.get('worker'), b.get('state'), res, when))
-    return 'CLAIM_UNAVAILABLE: %s 被 %s 阻塞' % (item_key, '；'.join(parts))
+    return 'RESOURCE_BUSY: CLAIM_UNAVAILABLE: %s 被 %s 阻塞' % (
+        item_key, '；'.join(parts))
 
 
 class RemoteCoordinator:
@@ -121,7 +124,9 @@ class RemoteCoordinator:
                                % (type(exc).__name__, exc)) from None
         execution = result.get('execution')
         if execution is None:
-            raise PrepareError(409, _claim_unavailable(item_key, result.get('blocked_by')))
+            blockers = result.get('blocked_by')
+            raise PrepareError(409, _claim_unavailable(item_key, blockers),
+                               code='RESOURCE_BUSY' if blockers else None)
         self._item = result.get('item')
         return execution
 

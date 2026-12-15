@@ -365,7 +365,8 @@ class WorkerAgent(SpawnWatchMixin):
             info, log_path = self._spawn_and_watch(cfg, row, spawn_command,
                                                    state_dir, prompt, claim)
         except review_round.PrepareError as exc:
-            self._ack(project, command_id, 'FAILED', fail_reason=exc.message,
+            outcome = 'WAITING' if exc.retryable else 'FAILED'
+            self._ack(project, command_id, outcome, fail_reason=exc.message,
                       claim=claim)
         except ValueError as exc:
             # spawn-option refusals (AGENT_MISSING / MODEL_UNAVAILABLE) arrive

@@ -120,6 +120,8 @@ python scripts/control_plane.py disable
 两者均不是空队列。若状态检查后快照恰好过期，Worker 等待刷新后使用原请求 ID 重放。
 未返回 `snapshot_fresh` 的旧协调面保留原有限退避；本地 CLI（非远程 Worker）仍保留同步刷新行为。
 
+**资源冲突与指令等待**：PR/分支/Issue 对象锁和 `path:<scope>` 锁由同一项目的 CP 台账原子领取；`path:*` 与所有 path scope 冲突，具体目录按路径前缀冲突。项目之间由独立 CP 台账隔离，`issue-<n>` / `repair-pr-<n>` 等被绑定的 worktree 名称再由 CP 所有权校验保护。Dashboard 在发送 review/repair 指令前会只读检查当前快照中的目标资源；冲突时保留 `PENDING` 指令，状态携带 `RESOURCE_BUSY`、占用任务、资源和租约截止时间，并跳过该指令继续发送无冲突工作。检查只是派发提示，Worker 的 `claim` 仍在 CP 事务中原子获取租约；若检查后另一 Worker 抢先领取，`WAITING` ack 会将指令回到队列并退还这次派发额度。等待随指令 TTL 有界，资源释放后的下一次派发扫描会重试。看板显示“等待资源释放”，可用同一稳定原因码接入 Issue #17 的确定性阻塞解释；普通进程、绑定或执行失败仍记作失败。
+
 新版 Worker 在一次逻辑领取中使用同一个请求 ID。服务端在同一 SQLite 事务写入
 领取回执和执行；响应丢失后，重试只能取回同机、同参、仍待接手的执行及原策略。
 已绑定、已上报、已过期或终态的执行不会通过同一个请求 ID 再被领取。新 Worker
