@@ -646,7 +646,7 @@ class Store(CommandStore):
                              'worker': row['worker'], 'state': row['state'],
                              'resources': json.loads(row['resources']),
                              'expires_at': row['expires_at'],
-                             'stealable': row['expires_at'] <= now,
+                             'stealable': bool(stealable),
                              'reason': 'resource_conflict'})
         return blockers or None
 
