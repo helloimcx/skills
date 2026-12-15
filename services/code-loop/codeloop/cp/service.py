@@ -1252,6 +1252,10 @@ class Service(CommandLedgerMixin):
         target = source.get('target_branch') or context['branch']
         git(e['worktree'], 'push', 'origin', context['head'] + ':refs/heads/' + target)
 
+    def worktree_owners(self, path):
+        from .worktrees import worktree_owners
+        return worktree_owners(self.store, path)
+
     def items(self, kind=None):
         return self.store.items(kind)
 

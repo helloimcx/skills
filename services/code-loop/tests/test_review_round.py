@@ -6,6 +6,7 @@ contract: claim, pr_facts, bind, abandon_quiet), and the real carrier —
 RemoteCoordinator over a WorkerService — against a scripted transport. The
 agent end-to-end (real store, real repo) lives in test_cp_agent.py."""
 import json
+import hashlib
 import sys
 import tempfile
 import unittest
@@ -18,6 +19,8 @@ for _p in (str(_Path(__file__).resolve().parents[1]),
            str(_Path(__file__).resolve().parents[1] / "scripts")):
     if _p not in _sys.path:
         _sys.path.insert(0, _p)
+
+EXEC_SUFFIX = hashlib.sha256(b'exec-1').hexdigest()[:12]
 
 from codeloop import review_round
 from codeloop.cp.client import ClientError
@@ -142,7 +145,7 @@ class PrepareRoundTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.cp_cfg = {'repo_root': str(Path(self.tmp.name) / 'repo'),
                        'worktree_root': str(Path(self.tmp.name) / 'wt')}
-        self.worktree = str(Path(self.tmp.name) / 'wt' / 'review-pr-88')
+        self.worktree = str(Path(self.tmp.name) / 'wt' / ('review-pr-88-' + EXEC_SUFFIX))
         self.git = FakeGit(head='head88')
 
     def tearDown(self):
@@ -166,11 +169,33 @@ class PrepareRoundTests(unittest.TestCase):
         self.assertEqual([(88, 300)], coordinator.claims)
         self.assertEqual([('exec-1', 3, self.worktree, None)], coordinator.binds)
         self.assertEqual([], coordinator.abandoned)
-        self.assertEqual([(self.cp_cfg['repo_root'], 'cat-file', '-e',
+        self.assertEqual([(self.cp_cfg['repo_root'], 'worktree', 'list', '--porcelain'),
+                          (self.cp_cfg['repo_root'], 'cat-file', '-e',
                            'head88^{commit}'),
                           (self.cp_cfg['repo_root'], 'worktree', 'add', '--detach',
                            self.worktree, 'head88'),
                           (self.worktree, 'rev-parse', 'HEAD')], self.git.calls)
+
+    def test_existing_worktree_is_never_removed_by_a_new_claim(self):
+        path = Path(self.worktree)
+        path.mkdir(parents=True)
+        marker = path / 'local-work'
+        marker.write_text('preserve')
+        result = review_round.prepare_round(self.coordinator(), self.cp_cfg, 88,
+                                            git_fn=self.git)
+        self.assertNotEqual(str(path), result['worktree'])
+        self.assertEqual('preserve', marker.read_text())
+        self.assertFalse(any(call[1:3] == ('worktree', 'remove')
+                             for call in self.git.calls))
+
+    def test_symlink_candidate_is_preserved(self):
+        path = Path(self.worktree)
+        path.parent.mkdir(parents=True)
+        path.symlink_to(Path(self.tmp.name) / 'missing')
+        result = review_round.prepare_round(self.coordinator(), self.cp_cfg, 88,
+                                            git_fn=self.git)
+        self.assertTrue(path.is_symlink())
+        self.assertNotEqual(str(path), result['worktree'])
 
     def test_unclaimable_never_touches_git(self):
         coordinator = self.coordinator(claim_error=review_round.PrepareError(
@@ -231,7 +256,7 @@ class RepairRoundTests(unittest.TestCase):
         self.cp_cfg = {'repo_root': str(Path(self.tmp.name) / 'repo'),
                        'worktree_root': str(Path(self.tmp.name) / 'wt'),
                        'branch_prefixes': ['feature/mocx/', 'fix/mocx/']}
-        self.worktree = str(Path(self.tmp.name) / 'wt' / 'repair-pr-88')
+        self.worktree = str(Path(self.tmp.name) / 'wt' / ('repair-pr-88-' + EXEC_SUFFIX))
         self.git = FakeGit(head='head88')
 
     def tearDown(self):
@@ -262,9 +287,9 @@ class RepairRoundTests(unittest.TestCase):
         coordinator = self.coordinator()
         round_claim = review_round.prepare_round(coordinator, self.cp_cfg, 88,
                                                  git_fn=git)
-        self.assertEqual('fix/mocx/repair-pr-88', round_claim['branch'])
-        self.assertIn((self.cp_cfg['repo_root'], 'worktree', 'add', '-B',
-                       'fix/mocx/repair-pr-88', self.worktree, 'head88'),
+        self.assertEqual(('fix/mocx/repair-pr-88-' + EXEC_SUFFIX), round_claim['branch'])
+        self.assertIn((self.cp_cfg['repo_root'], 'worktree', 'add', '-b',
+                       ('fix/mocx/repair-pr-88-' + EXEC_SUFFIX), self.worktree, 'head88'),
                       git.calls)
 
     def test_stale_local_branch_falls_back_to_temp_branch(self):
@@ -275,14 +300,14 @@ class RepairRoundTests(unittest.TestCase):
         coordinator = self.coordinator()
         round_claim = review_round.prepare_round(coordinator, self.cp_cfg, 88,
                                                  git_fn=git)
-        self.assertEqual('fix/mocx/repair-pr-88', round_claim['branch'])
+        self.assertEqual(('fix/mocx/repair-pr-88-' + EXEC_SUFFIX), round_claim['branch'])
 
     def test_missing_local_branch_falls_back_to_temp_branch(self):
         git = FakeGit(head='head88', local_branch_missing=True)
         coordinator = self.coordinator()
         round_claim = review_round.prepare_round(coordinator, self.cp_cfg, 88,
                                                  git_fn=git)
-        self.assertEqual('fix/mocx/repair-pr-88', round_claim['branch'])
+        self.assertEqual(('fix/mocx/repair-pr-88-' + EXEC_SUFFIX), round_claim['branch'])
 
     def test_branch_outside_prefix_convention_falls_back_to_temp(self):
         """A PR head branch the project's prefix list does not allow cannot be
@@ -295,14 +320,14 @@ class RepairRoundTests(unittest.TestCase):
             pr={'number': 88, 'head': {'ref': 'patch-1', 'sha': 'head88'}})
         round_claim = review_round.prepare_round(coordinator, cp_cfg, 88,
                                                  git_fn=git)
-        self.assertEqual('feature/mocx/repair-pr-88', round_claim['branch'])
+        self.assertEqual(('feature/mocx/repair-pr-88-' + EXEC_SUFFIX), round_claim['branch'])
 
     def test_temp_branch_prefix_follows_project_config(self):
         cp_cfg = dict(self.cp_cfg, branch_prefixes=['feature/'])
         git = FakeGit(head='head88', local_branch_missing=True)
         round_claim = review_round.prepare_round(self.coordinator(), cp_cfg, 88,
                                                  git_fn=git)
-        self.assertEqual('feature/repair-pr-88', round_claim['branch'])
+        self.assertEqual(('feature/repair-pr-88-' + EXEC_SUFFIX), round_claim['branch'])
 
     def test_head_mismatch_refuses_and_cleans_up(self):
         git = FakeGit(head='other')

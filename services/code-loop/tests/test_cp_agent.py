@@ -8,6 +8,7 @@ whole remote path (dispatch frame -> claim ttl=300 -> worktree -> bind ->
 spawn the adopting session -> ack) is exercised as deployed."""
 import gc
 import json
+import hashlib
 import os
 import queue
 import subprocess
@@ -633,7 +634,8 @@ class AgentEndToEndTests(unittest.TestCase):
             # 2) the work item is held by a RUNNING round on this machine
             execution = service.store.db.execute(
                 'SELECT * FROM executions').fetchone()
-            worktree = str(self.worktrees / 'review-pr-88')
+            suffix = hashlib.sha256(execution['id'].encode()).hexdigest()[:12]
+            worktree = str(self.worktrees / ('review-pr-88-' + suffix))
             self.assertEqual('RUNNING', execution['state'])
             self.assertEqual(worktree, execution['worktree'])
             self.assertEqual(self.head_sha,

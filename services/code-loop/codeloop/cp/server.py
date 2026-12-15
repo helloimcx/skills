@@ -973,6 +973,9 @@ def _invoke_read(service, verb, body):
     if verb == 'status':
         return service.status()
     if verb == 'executions':
+        if body.get('worktree') is not None:
+            from .worktrees import worktree_owners
+            return {'owners': worktree_owners(service.store, body['worktree'])}
         if body.get('execution_id') is not None:
             return {'execution': _execution_status(
                 service, body.get('execution_id'))}
@@ -1215,6 +1218,9 @@ def _invoke(service, verb, body, machine):
     if verb == 'list':
         return {'items': service.store.items(body.get('kind'))}
     if verb == 'executions':
+        if body.get('worktree') is not None:
+            from .worktrees import worktree_owners
+            return {'owners': worktree_owners(service.store, body['worktree'])}
         if body.get('execution_id') is not None:
             return {'execution': _execution_status(
                 service, body.get('execution_id'))}

@@ -13,6 +13,8 @@ half-made worktree — a round that cannot start must never cost a session.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import time
 from pathlib import Path
 
@@ -146,55 +148,83 @@ class RemoteCoordinator:
             pass   # lease sweep remains the recovery floor
 
 
+def _worktree_audit(cfg, event, path, execution=None, **details):
+    """Append local lifecycle evidence where the worker keeps its state."""
+    record = dict(event=event, path=str(path), execution=execution,
+                  timestamp=time.time(), **details)
+    if not cfg.get('state_dir'):
+        return
+    try:
+        directory = Path(cfg['state_dir'])
+        directory.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(directory / 'worktree-events.jsonl'),
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(record, ensure_ascii=False) + '\n').encode())
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        logging.warning('worktree audit failed for %s: %s', path, exc)
+
+
 def remove_worktree_quietly(cp_cfg, path, git_fn=None):
-    """Best effort: the original failure owns the error message."""
+    """Remove only a worktree created by this round, without force."""
     if not path or not cp_cfg:
         return
     git = git_fn or cp_runtime.git
     try:
         git(cp_cfg['repo_root'], 'worktree', 'remove', str(path))
-    except Exception:
-        pass
+        _worktree_audit(cp_cfg, 'removed', path)
+    except Exception as exc:
+        _worktree_audit(cp_cfg, 'removal_failed', path, error=str(exc))
+        logging.warning('worktree removal failed for %s: %s', path, exc)
 
 
-def _reclaim_leftover_worktree(cp_cfg, path, git):
-    """Remove a dead round's leftover at this feature's own naming so a retry
-    is not blocked by our own debris. Safe because the caller already holds
-    the claim: no live execution owns this PR's item, so nothing legitimate
-    can be working in it. git itself is the guard — ``worktree remove``
-    without --force refuses a dirty worktree and a path that is not a
-    registered worktree of this repository; anything it refuses is an
-    operator's to clean, never ours to delete."""
+def _available_worktree(cp_cfg, name, execution, git):
+    """Never reclaim an existing path on the strength of a new claim.
+
+    Git registration alone cannot establish that a previous owner is dead.
+    Reserve an execution-specific name and try a bounded number of alternatives
+    if an unknown path or stale registration occupies it.
+    """
+    import hashlib
+    suffix = hashlib.sha256(str(execution).encode()).hexdigest()[:12]
+    root = Path(cp_cfg['worktree_root'])
     try:
-        git(cp_cfg['repo_root'], 'worktree', 'remove', str(path))
-        return True
-    except Exception:
-        return False
+        listing = git(cp_cfg['repo_root'], 'worktree', 'list', '--porcelain')
+    except (OSError, ValueError) as exc:
+        raise PrepareError(502, 'WORKTREE_FAILED: cannot inspect registrations: %s' % exc) from None
+    registered = {Path(line[9:]).absolute() for line in listing.splitlines()
+                  if line.startswith('worktree ')}
+    for attempt in range(3):
+        candidate = root / ('%s-%s%s' % (name, suffix, '' if not attempt else '-%d' % attempt))
+        if not candidate.is_symlink() and not candidate.exists() and candidate.absolute() not in registered:
+            return candidate
+    raise PrepareError(502, 'WORKTREE_FAILED: all execution paths occupied; '
+                       'preserve existing directories and inspect git worktree list, '
+                       'owner execution and lease before manual recovery: %s' % root)
 
 
-def _prepare_worktree(cp_cfg, number, pr, git_fn=None):
+def _prepare_worktree(cp_cfg, number, pr, git_fn=None, execution=None):
     """Create this round's review worktree at the PR head, detached. The head
     comes from the claimed item, so the bind guard (worktree head ==
     payload.pr.head.sha) can only pass on this very commit."""
     git = git_fn or cp_runtime.git
     head = pr['head']['sha']
-    path = Path(cp_cfg['worktree_root']) / ('review-pr-%d' % number)
-    if path.exists() and not _reclaim_leftover_worktree(cp_cfg, path, git):
-        raise PrepareError(502, 'WORKTREE_FAILED: 目录已存在且不可回收（非本仓库注册的干净 '
-                                'worktree，需人工清理）：%s' % path)
+    path = _available_worktree(cp_cfg, 'review-pr-%d' % number, execution, git)
     try:
         try:
             git(cp_cfg['repo_root'], 'cat-file', '-e', head + '^{commit}')
         except ValueError:
             git(cp_cfg['repo_root'], 'fetch', 'origin', pr['head']['ref'])
         git(cp_cfg['repo_root'], 'worktree', 'add', '--detach', str(path), head)
+        _worktree_audit(cp_cfg, 'created', path, execution)
         actual = git(str(path), 'rev-parse', 'HEAD')
     except Exception as exc:
         # git does not only fail with GIT_FAILED: a timeout arrives as
         # subprocess.SubprocessError and a missing binary as OSError. Nothing
         # may escape past this point — the claim must be handed back and a
         # half-made worktree must not linger.
-        remove_worktree_quietly(cp_cfg, path, git)
         raise PrepareError(502, 'WORKTREE_FAILED: %s: %s'
                            % (type(exc).__name__, exc)) from None
     if actual != head:
@@ -203,14 +233,15 @@ def _prepare_worktree(cp_cfg, number, pr, git_fn=None):
     return str(path)
 
 
-def _repair_temp_branch(cp_cfg, number):
+def _repair_temp_branch(cp_cfg, number, execution):
     """The temp repair branch name for a conflict round: the project's fix
     prefix (repo convention: bug-type work rides fix/) + repair-pr-<n> — a
     namespace this feature owns, so a leftover from a dead round is ours to
     reuse (``-B`` moves it back onto the head)."""
     prefixes = cp_cfg.get('branch_prefixes') or ['fix/']
     prefix = next((p for p in prefixes if p.startswith('fix')), prefixes[0])
-    return prefix + 'repair-pr-%d' % number
+    import hashlib
+    return prefix + 'repair-pr-%d-%s' % (number, hashlib.sha256(str(execution).encode()).hexdigest()[:12])
 
 
 def _branch_occupied(cp_cfg, branch, git):
@@ -242,7 +273,7 @@ def _branch_allowed(cp_cfg, branch):
     return any(branch.startswith(p) for p in (cp_cfg.get('branch_prefixes') or []))
 
 
-def _prepare_repair_worktree(cp_cfg, number, pr, git_fn=None):
+def _prepare_repair_worktree(cp_cfg, number, pr, git_fn=None, execution=None):
     """Conflict-resolution worktree: a *branch* checkout the session can push
     to. The original PR branch when it is free, allowed by the project's
     branch convention, and exactly at the platform head; otherwise the temp
@@ -254,10 +285,7 @@ def _prepare_repair_worktree(cp_cfg, number, pr, git_fn=None):
     git = git_fn or cp_runtime.git
     head = pr['head']['sha']
     ref = pr['head']['ref']
-    path = Path(cp_cfg['worktree_root']) / ('repair-pr-%d' % number)
-    if path.exists() and not _reclaim_leftover_worktree(cp_cfg, path, git):
-        raise PrepareError(502, 'WORKTREE_FAILED: 目录已存在且不可回收（非本仓库注册的干净 '
-                                'worktree，需人工清理）：%s' % path)
+    path = _available_worktree(cp_cfg, 'repair-pr-%d' % number, execution, git)
     branch = None
     try:
         try:
@@ -270,14 +298,14 @@ def _prepare_repair_worktree(cp_cfg, number, pr, git_fn=None):
             branch = ref
             git(cp_cfg['repo_root'], 'worktree', 'add', str(path), ref)
         else:
-            branch = _repair_temp_branch(cp_cfg, number)
-            git(cp_cfg['repo_root'], 'worktree', 'add', '-B', branch,
+            branch = _repair_temp_branch(cp_cfg, number, execution)
+            git(cp_cfg['repo_root'], 'worktree', 'add', '-b', branch,
                 str(path), head)
+        _worktree_audit(cp_cfg, 'created', path, execution)
         actual = git(str(path), 'rev-parse', 'HEAD')
     except Exception as exc:
         # same bargain as the review worktree: nothing escapes past this
         # point with the claim held and a half-made worktree left behind
-        remove_worktree_quietly(cp_cfg, path, git)
         raise PrepareError(502, 'WORKTREE_FAILED: %s: %s'
                            % (type(exc).__name__, exc)) from None
     if actual != head:
@@ -307,10 +335,10 @@ def prepare_round(coordinator, cp_cfg, number, git_fn=None,
     try:
         if repair:
             branch, worktree = _prepare_repair_worktree(cp_cfg, number, pr,
-                                                        git_fn)
+                                                        git_fn, claim['id'])
         else:
             branch, worktree = None, _prepare_worktree(cp_cfg, number, pr,
-                                                       git_fn)
+                                                       git_fn, claim['id'])
     except PrepareError:
         coordinator.abandon_quiet(claim['id'], claim['token'])
         raise

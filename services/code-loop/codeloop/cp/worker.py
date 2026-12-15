@@ -198,6 +198,10 @@ class WorkerService:
         result = self.client.call('GET', self.client.endpoint('executions') + query)
         return result.get('executions', [])
 
+    def worktree_owners(self, path):
+        query = urlencode({'worktree': str(path)})
+        return self.client.call('GET', self.client.endpoint('executions') + '?' + query)['owners']
+
     def execution_status(self, execution):
         query = urlencode({'execution_id': execution})
         result = self.client.call(
