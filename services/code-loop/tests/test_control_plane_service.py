@@ -26,6 +26,21 @@ from codeloop.cp.service import Service
 from _service_test_base import Platform, git, ServiceTestsBase
 
 class ServiceTests(ServiceTestsBase):
+    def test_bind_records_execution_start_with_project_and_item_identity(self):
+        self.platform.data['issues'] = [self.issue()]
+        self.s.sync()
+        execution = self.s.claim('handler', 'worker')
+        self.assertIsNotNone(execution)
+        context = {'worktree': '/tmp/issue-1', 'branch': 'fix/test/issue-1',
+                   'head': 'a' * 40}
+        self.s.bind_checked(execution['id'], execution['token'], context)
+        events = self.s.store.lifecycle_events_after(execution_id=execution['id'])
+        started = [event for event in events if event['event_type'] == 'execution.started']
+        self.assertEqual(1, len(started))
+        self.assertEqual('a/b', started[0]['project_id'])
+        self.assertEqual('issue:1', started[0]['item_key'])
+        self.assertEqual(execution['id'], started[0]['execution_id'])
+
     def test_expired_review_of_merged_pr_is_not_requeued_after_sync(self):
         pr = self.pr()
         pr['body'] = 'fix'
