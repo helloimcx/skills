@@ -185,6 +185,19 @@ CREATE TABLE IF NOT EXISTS cp_events (
   kind TEXT,
   payload TEXT,
   created_at TEXT,
+  execution_cp_id TEXT,
+  operation TEXT,
+  UNIQUE(project_id, cp_id));
+-- CP evidence is the authoritative phase timestamp source for verification;
+-- mirror it by project and execution without copying credentials or sessions.
+CREATE TABLE IF NOT EXISTS cp_evidence (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL,
+  cp_id TEXT NOT NULL,
+  execution_cp_id TEXT,
+  kind TEXT,
+  payload TEXT,
+  created_at TEXT,
   UNIQUE(project_id, cp_id));
 -- Mirror of the CP command ledger: the executing agent of a loop execution is
 -- a ledger fact (the operator click names it), and the execution-history list
@@ -308,6 +321,36 @@ def connect(path):
             db.execute('ALTER TABLE prs ADD COLUMN mergeable INTEGER')
         except sqlite3.OperationalError:
             pass  # a concurrent connect() added it first
+    # Lifecycle analytics use the event's owner as a project-scoped join key.
+    # Old dashboard stores get nullable columns; collection repopulates them
+    # from the source CP snapshot on the next successful collect.
+    event_columns = {row[1] for row in db.execute('PRAGMA table_info(cp_events)')}
+    for column in ('execution_cp_id', 'operation'):
+        if column not in event_columns:
+            try:
+                db.execute('ALTER TABLE cp_events ADD COLUMN %s TEXT' % column)
+            except sqlite3.OperationalError:
+                pass  # a concurrent connect() added it first
+    db.execute('CREATE INDEX IF NOT EXISTS idx_cp_events_time '
+               'ON cp_events(project_id,created_at,cp_id)')
+    db.execute('CREATE INDEX IF NOT EXISTS idx_cp_events_numeric_time '
+               'ON cp_events(project_id,CAST(created_at AS REAL),cp_id)')
+    db.execute('CREATE INDEX IF NOT EXISTS idx_cp_events_execution '
+               'ON cp_events(project_id,execution_cp_id,created_at)')
+    db.execute('CREATE INDEX IF NOT EXISTS idx_cp_evidence_execution '
+               'ON cp_evidence(project_id,execution_cp_id,kind,created_at)')
+    db.execute('CREATE INDEX IF NOT EXISTS idx_cp_evidence_numeric_time '
+               'ON cp_evidence(project_id,CAST(created_at AS REAL),cp_id)')
+    db.execute('CREATE INDEX IF NOT EXISTS idx_exec_numeric_time '
+               'ON executions(project_id,CAST(created_at AS REAL),cp_id)')
+    db.execute('CREATE INDEX IF NOT EXISTS idx_outbox_project_action '
+               'ON outbox(project_id,action,state)')
+    db.execute('CREATE INDEX IF NOT EXISTS idx_prs_project_created '
+               'ON prs(project_id,created_at,number)')
+    db.execute('CREATE INDEX IF NOT EXISTS idx_prs_project_merged '
+               'ON prs(project_id,merged_at,number)')
+    db.execute('CREATE INDEX IF NOT EXISTS idx_issues_project_created '
+               'ON issues(project_id,created_at,number)')
     # …and before the manual review-trigger registration columns.
     columns = {row[1] for row in db.execute('PRAGMA table_info(projects)')}
     for column in ('repo_cwd', 'entry_doc', 'rules_doc', 'spawn_command',

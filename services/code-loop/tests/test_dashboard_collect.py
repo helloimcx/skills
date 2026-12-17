@@ -59,6 +59,8 @@ CREATE TABLE leases (resource TEXT, execution_id INTEGER, token TEXT, expires_at
 CREATE TABLE outbox (id INTEGER PRIMARY KEY, execution_id INTEGER, action TEXT,
   payload TEXT, state TEXT, receipt TEXT);
 CREATE TABLE events (id INTEGER PRIMARY KEY, kind TEXT, payload TEXT, created_at TEXT);
+CREATE TABLE evidence (id TEXT PRIMARY KEY, execution_id INTEGER, kind TEXT,
+  payload TEXT, created_at TEXT);
 """
 
 
@@ -151,6 +153,14 @@ class CollectTests(unittest.TestCase):
             src.execute("INSERT INTO executions VALUES (1,1,'w','','','FINISHED','wt','br','h',"
                         "NULL,1,'2026-09-05T01:00:00Z')")
             src.execute("INSERT INTO events VALUES (1,'machine.enabled','{}','2026-09-05T00:00:00Z')")
+            src.execute("INSERT INTO events VALUES (2,'execution.bound',"
+                        "'{\"execution_id\":1}','1797465600.0')")
+            src.execute("INSERT INTO outbox VALUES (7,1,'create_pr','{}','SENT',"
+                        "'{\"number\":101}')")
+            src.execute("INSERT INTO events VALUES (3,'publication.sent',"
+                        "'{\"operation\":7}','1797465900.0')")
+            src.execute("INSERT INTO evidence VALUES ('evidence-1',1,'verification',"
+                        "'{}','1797465800.0')")
             src.commit()
             src.close()
         return project_dir
@@ -211,7 +221,13 @@ class CollectTests(unittest.TestCase):
         items = db.execute('SELECT * FROM work_items').fetchall()
         self.assertEqual(1, len(items))
         self.assertEqual('discover', items[0]['kind'])
-        self.assertEqual(1, db.execute('SELECT COUNT(*) FROM cp_events').fetchone()[0])
+        self.assertEqual(3, db.execute('SELECT COUNT(*) FROM cp_events').fetchone()[0])
+        bound = db.execute("SELECT execution_cp_id FROM cp_events WHERE kind='execution.bound'").fetchone()
+        self.assertEqual('1', bound['execution_cp_id'])
+        published = db.execute("SELECT execution_cp_id,operation FROM cp_events "
+                                "WHERE kind='publication.sent'").fetchone()
+        self.assertEqual(('1', '7'), tuple(published))
+        self.assertEqual(1, db.execute('SELECT COUNT(*) FROM cp_evidence').fetchone()[0])
         self.assertEqual(1, db.execute('SELECT COUNT(*) FROM sync_log WHERE ok=1').fetchone()[0])
 
     def test_second_collect_reads_the_observer_store_without_http(self):

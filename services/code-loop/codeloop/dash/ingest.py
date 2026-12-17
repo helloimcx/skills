@@ -231,7 +231,11 @@ RUNTIME_TABLES = {
                ('action', 'action'), ('state', 'state'), ('receipt', 'receipt'),
                ('created_at', None)],
     'cp_events': [('cp_id', 'id'), ('kind', 'kind'), ('payload', 'payload'),
-                  ('created_at', 'created_at')],
+                  ('created_at', 'created_at'),
+                  ('execution_cp_id', 'execution_cp_id'), ('operation', 'operation')],
+    'cp_evidence': [('cp_id', 'id'), ('execution_cp_id', 'execution_id'),
+                    ('kind', 'kind'), ('payload', 'payload'),
+                    ('created_at', 'created_at')],
     # Command ledger mirror: the execution-history list resolves a loop
     # execution's agent from the ledger without reopening the project store.
     'commands': [('cp_id', 'id'), ('action', 'action'), ('number', 'number'),
