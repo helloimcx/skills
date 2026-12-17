@@ -35,7 +35,7 @@ OBSERVER_TTL = 600
 # control-plane table name -> runtime key in store.replace_runtime
 CP_TABLES = {'work_items': 'work_items', 'executions': 'executions',
              'leases': 'leases', 'outbox': 'outbox', 'events': 'cp_events',
-             'commands': 'commands'}
+             'evidence': 'cp_evidence', 'commands': 'commands'}
 
 
 class CollectError(RuntimeError):
@@ -159,6 +159,29 @@ def copy_runtime(db, pid, cp_db_path):
         for table, key in CP_TABLES.items():
             runtime[key] = ([dict(row) for row in source.execute('SELECT * FROM ' + table)]
                             if table in present else [])
+        # Extract stable owner keys from the event payload while the source
+        # snapshot is open. This lets project/time-bounded analytics join a
+        # lifecycle event to one execution without scanning or guessing from
+        # text elsewhere. Publication events name an outbox operation, whose
+        # owner is recorded in the same source snapshot.
+        outbox_owner = {str(row.get('id')): str(row.get('execution_id'))
+                        for row in runtime.get('outbox', [])}
+        for event in runtime.get('cp_events', []):
+            try:
+                payload = json.loads(event.get('payload') or '{}')
+            except (TypeError, ValueError):
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            execution = (payload.get('execution_id') or payload.get('execution'))
+            if execution is None and (str(event.get('kind') or '').startswith('execution.')
+                                      or event.get('kind') == 'execution.claimed'):
+                execution = payload.get('id')
+            operation = payload.get('operation')
+            if execution is None and operation is not None:
+                execution = outbox_owner.get(str(operation))
+            event['execution_cp_id'] = str(execution) if execution is not None else None
+            event['operation'] = str(operation) if operation is not None else None
         store.replace_runtime(db, pid, runtime)
         return {key: len(rows) for key, rows in runtime.items()}
     finally:
