@@ -61,6 +61,9 @@ class ScriptedWorker:
         self.claims = []
         self.binds = []
 
+    def status(self):
+        return {'enabled': True}
+
     def claim_raw(self, loop, worker=None, item_id=None, ttl=None):
         self.claims.append((loop, item_id, ttl))
         if self.claim_error is not None:
@@ -387,6 +390,16 @@ class SpawnOptionTests(unittest.TestCase):
                                               'worktree_root': str(self.root / 'wt')},
             worker_factory=lambda cfg: self.worker,
             spawn_argv_fn=fake_spawn_argv)
+        self.cp_cfg_patch = patch.object(
+            review_round, 'cp_config', return_value={})
+        self.cp_cfg_patch.start()
+        self.addCleanup(self.cp_cfg_patch.stop)
+        self.preflight_patch = patch.object(
+            trigger.preflight_mod, 'check_worker_round',
+            return_value={'state': 'READY', 'code': 'PREFLIGHT_READY',
+                          'source': 'local', 'next_step': 'Continue.'})
+        self.preflight_patch.start()
+        self.addCleanup(self.preflight_patch.stop)
 
     def tearDown(self):
         self.tmp.cleanup()

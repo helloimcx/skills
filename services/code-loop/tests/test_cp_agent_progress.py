@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import sys as _sys
 from pathlib import Path as _Path
@@ -297,6 +298,16 @@ class ProgressEndToEndTests(unittest.TestCase):
             registration_loader=lambda project: registration(self.cfg_dir, self.cli),
             cfg_factory=lambda project, row: self.worker.cfg,
             db_path=str(self.agent_db))
+        self.cp_cfg_patch = mock.patch.object(
+            agent_mod.review_round, 'cp_config', return_value={})
+        self.cp_cfg_patch.start()
+        self.addCleanup(self.cp_cfg_patch.stop)
+        self.preflight_patch = mock.patch.object(
+            agent_mod.trigger.preflight_mod, 'check_worker_round',
+            return_value={'state': 'READY', 'code': 'PREFLIGHT_READY',
+                          'source': 'local', 'next_step': 'Continue.'})
+        self.preflight_patch.start()
+        self.addCleanup(self.preflight_patch.stop)
         self.stop = threading.Event()
         threading.Thread(target=self.agent.run, args=(self.stop,),
                          daemon=True).start()
