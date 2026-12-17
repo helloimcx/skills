@@ -9,8 +9,11 @@ shortens the latency between an arriving issue and the next worker round.
 
 Machine-local config (next to control-plane.json):
     ~/.code-loop/projects/<org>__<repo>/triggers.json
-State (under the CP state dir): trigger-state.json (cursor/cooldown),
-trigger-log.jsonl (decisions), trigger-prompt-<round>.txt + trigger-spawn.log.
+State (under the CP state dir): trigger-state.json (cursor/cooldown and
+preflight retry record), trigger-log.jsonl (decisions),
+trigger-prompt-<round>.txt + trigger-spawn.log. A failed preflight leaves the
+issue unseen and does not advance the model-round budget; the bounded timer
+rechecks on a later scheduled tick.
 """
 from __future__ import annotations
 
@@ -28,6 +31,7 @@ import uuid
 # drag this module (and cp.service) in behind it. Re-exported here so the
 # trigger's own spawn path and existing callers keep one obvious entry point.
 from .cli import resolve_command
+from . import preflight as preflight_mod
 from .cp.github import GitHub
 Gitea = GitHub
 from .cp.service import Service
@@ -372,13 +376,6 @@ def _absolute(value, field):
     return str(path)
 
 
-def _existing_doc(value, field):
-    path = _absolute(value, field)
-    if not Path(path).is_file():
-        raise ValueError('%s_MISSING: %s' % (field.upper(), path))
-    return path
-
-
 def load_triggers(path):
     """Validate machine-local trigger config; fail closed on anything odd."""
     path = Path(path).expanduser().resolve()
@@ -397,8 +394,11 @@ def load_triggers(path):
     cfg['repo_cwd'] = _absolute(cfg['repo_cwd'], 'repo_cwd')
     if not Path(cfg['repo_cwd']).is_dir():
         raise ValueError('REPO_CWD_MISSING: ' + cfg['repo_cwd'])
-    cfg['entry_doc'] = _existing_doc(cfg['entry_doc'], 'entry_doc')
-    cfg['rules_doc'] = _existing_doc(cfg['rules_doc'], 'rules_doc')
+    # Resolve paths here, but defer file availability to the recorded
+    # preflight after state is available. A missing prompt file is a retryable
+    # dependency block, not an unobservable config exception.
+    cfg['entry_doc'] = _absolute(cfg['entry_doc'], 'entry_doc')
+    cfg['rules_doc'] = _absolute(cfg['rules_doc'], 'rules_doc')
     rules = cfg['rules']
     if not isinstance(rules, list) or not rules:
         raise ValueError('INVALID_CONFIG: rules must be a non-empty list')
@@ -588,7 +588,7 @@ def _load_cp_config(path, cwd):
 
 def run(cfg_path, mode='run', dry_run=False, now=None, github_factory=None,
         service_factory=None, config_provider=None, popen_fn=None, which_fn=None,
-        gitea_factory=None):
+        gitea_factory=None, preflight_fn=None):
     """One deterministic trigger evaluation; never raises, returns a decision."""
     state_dir = None
     state_lock = None
@@ -611,13 +611,37 @@ def run(cfg_path, mode='run', dry_run=False, now=None, github_factory=None,
             log_decision(state_dir, now, decision)
             return decision
 
+        def blocked(result, matched=None):
+            record = preflight_mod.record_failure(state.get('preflight'), result, now)
+            state['preflight'] = record
+            return finish(_decision('BLOCKED_PREFLIGHT', matched,
+                                    reason=record['code'], preflight=record))
+
+        def clear_preflight():
+            state.pop('preflight', None)
+
+        previous_preflight = state.get('preflight')
+        if (mode == 'run' and previous_preflight
+                and not preflight_mod.probe_due(previous_preflight, now)):
+            return finish(_decision('SKIPPED_PREFLIGHT_BACKOFF',
+                                    reason=preflight_mod.result_state(previous_preflight, now),
+                                    preflight=previous_preflight))
+
         if cfg['cooldown_minutes'] and now - state['last_fired'] < cfg['cooldown_minutes'] * 60:
             return finish(_decision('SKIPPED_COOLDOWN', reason='cooldown window'))
-        status = (service_factory or (lambda c: Service(c)))(cp_cfg).status()
+        try:
+            status = (service_factory or (lambda c: Service(c)))(cp_cfg).status()
+        except Exception as exc:  # noqa: BLE001 — dependency probes are classified, not fatal
+            return blocked(preflight_mod.classify_error('control_plane', exc))
         if not status.get('enabled'):
-            return finish(_decision('SKIPPED_NOT_ENABLED', reason='machine not enabled'))
+            return blocked({'state': 'BLOCKED', 'code': 'CONTROL_PLANE_DISABLED',
+                            'source': 'control_plane',
+                            'next_step': 'Enable the registered project in Control Plane, then retry.'})
         platform_fn = github_factory or gitea_factory or (lambda p: GitHub(p))
-        issues = platform_fn(cp_cfg['platform']).list_issues(state='open')
+        try:
+            issues = platform_fn(cp_cfg['platform']).list_issues(state='open')
+        except Exception as exc:  # noqa: BLE001 — persist a stable, secret-free cause
+            return blocked(preflight_mod.classify_error('github_api', exc))
         state['seen'] = {k: v for k, v in state['seen'].items()
                          if k in {str(issue_key(raw)) for raw in issues}}
         matched = match_rules(cfg, issues, state['seen'])
@@ -627,28 +651,37 @@ def run(cfg_path, mode='run', dry_run=False, now=None, github_factory=None,
             state['seen'].update({k: {'number': n} for k, n in matched})
             return finish(_decision('SKIPPED_BOOTSTRAP', matched, 'cursor primed'))
         if not matched:
+            clear_preflight()
             return finish(_decision('SKIPPED_NO_MATCH', reason='no new matching issue'))
         if (cfg['max_rounds_per_day']
                 and state['fired_date'] == day_key(now)
                 and state['fired_count'] >= cfg['max_rounds_per_day']):
             return finish(_decision('SKIPPED_DAILY_CAP', matched, 'daily cap reached'))
+        try:
+            preflight_result = (preflight_fn or preflight_mod.check_local_dependencies)(
+                cfg, cp_cfg, which_fn=which_fn)
+        except Exception as exc:  # noqa: BLE001 — unknown probe failures remain distinguishable
+            return blocked(preflight_mod.classify_error('local_dependencies', exc), matched)
+        if (not isinstance(preflight_result, dict)
+                or preflight_result.get('state') not in ('READY', 'BLOCKED', 'UNKNOWN')):
+            return blocked({'state': 'UNKNOWN', 'code': 'PREFLIGHT_RESULT_INVALID',
+                            'source': 'local_dependencies',
+                            'next_step': 'Inspect the dependency probe and retry.'}, matched)
+        if preflight_result['state'] != 'READY':
+            return blocked(preflight_result, matched)
+        clear_preflight()
         prompt = cfg['spawn']['prompt_template'].format(
             rules_doc=cfg['rules_doc'], entry_doc=cfg['entry_doc'])
         if cfg['loop'] == 'handler':
             prompt += HANDLER_DELIVERY_CONTRACT
         if mode == 'check':
             return finish(_decision('MATCHED', matched, 'check only', prompt=prompt))
-        # Seen is marked on the attempt, not the outcome: a failed spawn must
-        # not re-fire on the same issue every cooldown window; cron catches it.
-        state['seen'].update({k: {'number': n} for k, n in matched})
         try:
             info = spawn_worker(cfg, state_dir, prompt, dry_run,
                                 popen_fn=popen_fn, which_fn=which_fn)
         except OSError as exc:
-            _advance_fire(state, now)
-            return finish({'ok': False, 'event': 'ERROR',
-                           'matched_numbers': [n for _, n in matched],
-                           'reason': 'spawn failed: %s' % exc})
+            return blocked(preflight_mod.classify_error('spawn', exc), matched)
+        state['seen'].update({k: {'number': n} for k, n in matched})
         _advance_fire(state, now)
         event = 'SPAWNED_DRYRUN' if dry_run else 'SPAWNED'
         return finish(_decision(event, matched, None, pid=info['pid'],

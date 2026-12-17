@@ -56,6 +56,16 @@ class SpawnLivenessTests(unittest.TestCase):
             spawn_grace_seconds=0.02,
             spawn_grace_poll_seconds=0.001,
             follow_fn=lambda *a, **k: self.followed.append((a, k)))
+        self.cp_cfg_patch = mock.patch.object(
+            agent_mod.review_round, 'cp_config', return_value={})
+        self.cp_cfg_patch.start()
+        self.addCleanup(self.cp_cfg_patch.stop)
+        self.preflight_patch = mock.patch.object(
+            trigger.preflight_mod, 'check_worker_round',
+            return_value={'state': 'READY', 'code': 'PREFLIGHT_READY',
+                          'source': 'local', 'next_step': 'Continue.'})
+        self.preflight_patch.start()
+        self.addCleanup(self.preflight_patch.stop)
 
     def tearDown(self):
         self.tmp.cleanup()

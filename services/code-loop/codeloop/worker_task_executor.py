@@ -720,8 +720,17 @@ class WorkerTaskExecutor:
         project, row, cfg, agent_name, _model, argv = self._context(
             task, require_handler=True)
         number = task['payload']['number']
-        coordinator = review_round.RemoteCoordinator(
-            self.agent.worker_factory(cfg), loop='handler')
+        worker = self.agent.worker_factory(cfg)
+        projects_root = getattr(self.agent, 'projects_root', None)
+        if not projects_root:
+            projects_root = str(Path(row.get('config_path') or '.').parent)
+        project_cfg = review_round.cp_config(row, projects_root, project)
+        preflight = trigger.preflight_mod.check_worker_round(
+            project_cfg, row, 'handler', worker.status, argv)
+        if preflight.get('state') != 'READY':
+            raise WorkerTaskExecutionError(
+                'PREFLIGHT_BLOCKED: %s' % preflight.get('code', 'UNKNOWN'))
+        coordinator = review_round.RemoteCoordinator(worker, loop='handler')
         prepared = review_round.prepare_round(
             coordinator, cfg, number, git_fn=self.agent.git_fn)
         record_claim = getattr(self.agent, '_record_worker_task_claim', None)
