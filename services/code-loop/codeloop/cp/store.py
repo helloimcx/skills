@@ -66,7 +66,10 @@ def _conflicts(left, right):
 
 
 class Store(CommandStore):
-    def __init__(self, state_dir, check_same_thread=True):
+    def __init__(self, state_dir, check_same_thread=True, project_id='unknown'):
+        if not isinstance(project_id, str) or not project_id:
+            raise ValueError('LIFECYCLE_PROJECT_INVALID')
+        self.project_id = project_id
         self.state_dir = Path(state_dir).expanduser().resolve()
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.locks_dir = self.state_dir / 'locks'
@@ -132,6 +135,29 @@ class Store(CommandStore):
                 id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
                 payload TEXT NOT NULL, created_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS lifecycle_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                event_key TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                item_id TEXT,
+                item_key TEXT,
+                execution_id TEXT,
+                parent_execution_id TEXT,
+                session_id TEXT,
+                parent_session_id TEXT,
+                source TEXT NOT NULL,
+                occurred_at REAL NOT NULL,
+                recorded_at REAL NOT NULL,
+                payload TEXT NOT NULL,
+                UNIQUE(project_id,event_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_lifecycle_execution
+                ON lifecycle_events(project_id,execution_id,id);
+            CREATE INDEX IF NOT EXISTS idx_lifecycle_item
+                ON lifecycle_events(project_id,item_key,id);
+            CREATE INDEX IF NOT EXISTS idx_lifecycle_type_time
+                ON lifecycle_events(project_id,event_type,occurred_at);
             CREATE TABLE IF NOT EXISTS event_sources (
                 source_id TEXT PRIMARY KEY,
                 event_id INTEGER REFERENCES events(id)
@@ -208,18 +234,40 @@ class Store(CommandStore):
         if not isinstance(execution, str) or not execution:
             raise ValueError('PROGRESS_EXECUTION: execution must be a non-empty string')
         clean = []
-        for event in events or []:
+        raw_events = list(events or [])
+        event_by_seq = {}
+        for event in raw_events:
             seq = (event or {}).get('seq')
             if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
                 raise ValueError('PROGRESS_SEQ: seq must be a positive integer')
             clean.append((execution, seq, _json(event), now))
+            event_by_seq[seq] = event
         with self.transaction():
             added = 0
+            identity = self.db.execute(
+                '''SELECT e.item_id,w.key AS item_key FROM executions e
+                     LEFT JOIN work_items w ON w.id=e.item_id WHERE e.id=?''',
+                (execution,)).fetchone()
             for row in clean:
                 cur = self.db.execute(
                     'INSERT OR IGNORE INTO progress_events(execution, seq, payload, '
                     'created_at) VALUES (?,?,?,?)', row)
                 added += cur.rowcount
+                if cur.rowcount:
+                    event = event_by_seq.get(row[1])
+                    session_id = ((event or {}).get('child_session_id')
+                                  or (event or {}).get('session_id'))
+                    parent_session_id = (event or {}).get('parent_session_id')
+                    if session_id:
+                        self.record_lifecycle_event(
+                            'progress:%s:%s:session' % (execution, row[1]),
+                            'agent.session_linked',
+                            item_id=identity['item_id'] if identity else None,
+                            item_key=identity['item_key'] if identity else None,
+                            execution_id=execution, session_id=session_id,
+                            parent_session_id=parent_session_id,
+                            source='agent.progress', occurred_at=now,
+                            payload={'seq': row[1], 'raw_event': event})
             return added
 
     def progress_rows(self, execution, after_seq=0):
@@ -256,6 +304,189 @@ class Store(CommandStore):
                 print('codeloop: event sink failed for %s: %s' % (kind, exc),
                       file=sys.stderr)
         return cur.lastrowid
+
+    def record_lifecycle_event(self, event_key, event_type, *, item_id=None,
+                               item_key=None, execution_id=None,
+                               parent_execution_id=None, session_id=None,
+                               parent_session_id=None, source='control_plane',
+                               occurred_at=None, payload=None):
+        """Append one immutable, project-scoped lifecycle fact.
+
+        ``event_key`` is the source's replay identity. Replaying the same
+        payload returns the original row; reusing an identity for a different
+        fact is rejected. ``occurred_at`` is source time and ``recorded_at``
+        is coordinator receipt time, so callers can distinguish measured
+        work from late ingestion.
+        """
+        if not isinstance(event_key, str) or not event_key:
+            raise ValueError('LIFECYCLE_EVENT_KEY_INVALID')
+        if not isinstance(event_type, str) or not event_type:
+            raise ValueError('LIFECYCLE_EVENT_TYPE_INVALID')
+        if not isinstance(source, str) or not source:
+            raise ValueError('LIFECYCLE_EVENT_SOURCE_INVALID')
+        for name, value in (('item_id', item_id), ('item_key', item_key),
+                            ('execution_id', execution_id),
+                            ('parent_execution_id', parent_execution_id),
+                            ('session_id', session_id),
+                            ('parent_session_id', parent_session_id)):
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError('LIFECYCLE_EVENT_ID_INVALID: ' + name)
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise ValueError('LIFECYCLE_EVENT_PAYLOAD_INVALID')
+        occurred_at = time.time() if occurred_at is None else occurred_at
+        if (isinstance(occurred_at, bool) or not isinstance(occurred_at, (int, float))
+                or not math.isfinite(occurred_at)):
+            raise ValueError('LIFECYCLE_EVENT_TIME_INVALID')
+        recorded_at = time.time()
+        encoded = _json(payload)
+        fields = (self.project_id, event_key, event_type, item_id, item_key,
+                  execution_id, parent_execution_id, session_id,
+                  parent_session_id, source, float(occurred_at), encoded)
+        with (nullcontext() if self.db.in_transaction else self.transaction()):
+            self.db.execute(
+                '''INSERT OR IGNORE INTO lifecycle_events
+                   (project_id,event_key,event_type,item_id,item_key,execution_id,
+                    parent_execution_id,session_id,parent_session_id,source,
+                    occurred_at,recorded_at,payload)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (*fields[:10], fields[10], recorded_at, fields[11]))
+            row = self.db.execute(
+                '''SELECT id,event_type,item_id,item_key,execution_id,
+                          parent_execution_id,session_id,parent_session_id,
+                          source,payload FROM lifecycle_events
+                   WHERE project_id=? AND event_key=?''',
+                (self.project_id, event_key)).fetchone()
+            comparable = (row['event_type'], row['item_id'], row['item_key'],
+                          row['execution_id'], row['parent_execution_id'],
+                          row['session_id'], row['parent_session_id'],
+                          row['source'], row['payload'])
+            if comparable != (event_type, item_id, item_key, execution_id,
+                              parent_execution_id, session_id,
+                              parent_session_id, source, encoded):
+                raise ValueError('LIFECYCLE_EVENT_CONFLICT: ' + event_key)
+            return row['id']
+
+    def lifecycle_events_after(self, after=0, limit=500, *, project_id=None,
+                               execution_id=None, item_key=None):
+        if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+            raise ValueError('LIFECYCLE_CURSOR_INVALID')
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 5000:
+            raise ValueError('LIFECYCLE_LIMIT_INVALID')
+        project_id = self.project_id if project_id is None else project_id
+        if not isinstance(project_id, str) or not project_id:
+            raise ValueError('LIFECYCLE_PROJECT_INVALID')
+        clauses, args = ['project_id=?', 'id>?'], [project_id, after]
+        if execution_id is not None:
+            clauses.append('execution_id=?')
+            args.append(execution_id)
+        if item_key is not None:
+            clauses.append('item_key=?')
+            args.append(item_key)
+        args.append(limit)
+        rows = self.db.execute(
+            'SELECT * FROM lifecycle_events WHERE ' + ' AND '.join(clauses)
+            + ' ORDER BY id LIMIT ?', args).fetchall()
+        return [{**{key: row[key] for key in row.keys() if key != 'payload'},
+                 'payload': json.loads(row['payload'])} for row in rows]
+
+    def record_schedule_trigger(self, request_id, loop, worker, selector=None,
+                                 occurred_at=None, machine_id=None):
+        if not isinstance(request_id, str) or not request_id:
+            raise ValueError('SCHEDULE_REQUEST_INVALID')
+        source_key = '%s:%s' % (machine_id, request_id) if machine_id else request_id
+        attempt_key = '%s:claim:%s' % (self.project_id, source_key)
+        self.record_lifecycle_event(
+            attempt_key + ':triggered', 'schedule.triggered',
+            item_key=selector if isinstance(selector, str) else None,
+            source='control_plane.claim', occurred_at=occurred_at,
+            payload={'loop': loop, 'worker': worker, 'selector': selector,
+                     'request_id': request_id, 'machine_id': machine_id})
+        return attempt_key
+
+    def record_schedule_failure(self, attempt_key, selector, exc):
+        self.record_lifecycle_event(
+            attempt_key + ':failed', 'schedule.failed',
+            item_key=selector if isinstance(selector, str) else None,
+            source='control_plane.claim', payload={
+                'error_type': type(exc).__name__,
+                'reason_code': str(exc).split(':', 1)[0][:80]})
+
+    def lifecycle_metrics(self):
+        """Return duration facts with explicit coverage for legacy/missing data."""
+        events, cursor = [], 0
+        while True:
+            page = self.lifecycle_events_after(after=cursor, limit=5000)
+            if not page:
+                break
+            events.extend(page)
+            cursor = page[-1]['id']
+        by_execution, by_item = {}, {}
+        for event in events:
+            if event['execution_id']:
+                by_execution.setdefault(event['execution_id'], []).append(event)
+            if event['item_id']:
+                by_item.setdefault(event['item_id'], []).append(event)
+        executions = self.db.execute(
+            '''SELECT e.id,e.item_id,e.state,e.created_at,w.key AS item_key
+                 FROM executions e JOIN work_items w ON w.id=e.item_id
+                ORDER BY e.created_at,e.id''').fetchall()
+        rows = []
+        queue_known = duration_known = 0
+        for execution in executions:
+            facts = by_execution.get(execution['id'], [])
+            starts = [e for e in facts if e['event_type'] == 'execution.started']
+            finishes = [e for e in facts if e['event_type'] in
+                        ('execution.finished', 'execution.cancelled')]
+            claims = [e for e in facts if e['event_type'] == 'schedule.claimed']
+            queue_events = [e for e in by_item.get(execution['item_id'], [])
+                            if e['event_type'] in ('work_item.queued', 'work_item.requeued')]
+            duration = (max(finishes, key=lambda e: e['occurred_at'])['occurred_at']
+                        - min(starts, key=lambda e: e['occurred_at'])['occurred_at']
+                        if starts and finishes and max(finishes, key=lambda e: e['occurred_at'])['occurred_at']
+                        >= min(starts, key=lambda e: e['occurred_at'])['occurred_at']
+                        else None)
+            claim_time = min((e['occurred_at'] for e in claims), default=None)
+            eligible_queue_events = [e for e in queue_events
+                                     if claim_time is not None
+                                     and e['occurred_at'] <= claim_time]
+            queue_start = (max(eligible_queue_events, key=lambda e: e['occurred_at'])
+                           if eligible_queue_events else None)
+            wait = (claim_time - queue_start['occurred_at']
+                    if claim_time is not None and queue_start else None)
+            duration_known += duration is not None
+            queue_known += wait is not None
+            rows.append({'execution_id': execution['id'], 'item_id': execution['item_id'],
+                         'item_key': execution['item_key'], 'state': execution['state'],
+                         'queue_wait_seconds': wait, 'execution_seconds': duration,
+                         'missing': [name for name, value in
+                                     (('queue_start', [queue_start] if queue_start else []),
+                                      ('claim', claims),
+                                      ('execution_start', starts), ('execution_end', finishes))
+                                     if not value]})
+        total = len(rows)
+        attempts = {event['event_key'].rsplit(':', 1)[0] for event in events
+                    if event['event_type'] == 'schedule.triggered'}
+        outcomes = {}
+        for event in events:
+            if event['event_type'] not in ('schedule.claimed', 'schedule.no_work',
+                                           'schedule.blocked', 'schedule.failed'):
+                continue
+            attempt = event['event_key'].rsplit(':', 1)[0]
+            outcomes[attempt] = event['event_type']
+        schedule_counts = {name: sum(value == 'schedule.' + name
+                                     for value in outcomes.values())
+                           for name in ('claimed', 'no_work', 'blocked', 'failed')}
+        return {'project_id': self.project_id, 'executions': rows,
+                'scheduling_attempts': {
+                    'triggered': len(attempts), **schedule_counts,
+                    'outcome_coverage': (len(attempts.intersection(outcomes)) / len(attempts)
+                                         if attempts else None)},
+                'queue_wait': {'known': queue_known, 'total': total,
+                               'coverage': queue_known / total if total else None},
+                'execution_duration': {'known': duration_known, 'total': total,
+                                       'coverage': duration_known / total if total else None}}
 
     def events_after(self, event_id=0, limit=500):
         if not isinstance(event_id, int) or isinstance(event_id, bool) or event_id < 0:
@@ -313,14 +544,29 @@ class Store(CommandStore):
                     # (a SUCCEEDED verdict is a fact and stays).
                     self.db.execute("UPDATE work_items SET state='READY' WHERE id=?", (old['id'],))
                     self.event('item.revived', {'id': old['id'], 'key': key, 'version': version})
+                    prior_requeues = self.db.execute(
+                        "SELECT COUNT(*) FROM lifecycle_events WHERE project_id=? "
+                        "AND item_id=? AND event_type='work_item.requeued'",
+                        (self.project_id, old['id'])).fetchone()[0]
+                    self.record_lifecycle_event(
+                        'work-item:%s:requeued:%d' % (old['id'], prior_requeues + 1),
+                        'work_item.requeued', item_id=old['id'], item_key=key,
+                        source='control_plane.sync', payload={
+                            'version': version, 'reason': 'same_version_revived'})
                     return dict(old, state='READY')
                 return dict(old)
             self.db.execute("UPDATE work_items SET state='CANCELLED' WHERE key=? AND state='READY'", (key,))
             item_id = uuid.uuid4().hex
+            created_at = time.time()
             self.db.execute('''INSERT INTO work_items (id,key,kind,version,payload,resources,state,priority,created_at)
                 VALUES (?,?,?,?,?,?,?,?,?)''',
-                (item_id, key, kind, version, payload_json, resource_json, state, priority, time.time()))
+                (item_id, key, kind, version, payload_json, resource_json, state, priority, created_at))
             self.event('item.created', {'id': item_id, 'key': key, 'version': version})
+            self.record_lifecycle_event(
+                'work-item:%s:%s:queued' % (item_id, version), 'work_item.queued',
+                item_id=item_id, item_key=key, source='control_plane.sync',
+                occurred_at=created_at,
+                payload={'kind': kind, 'version': version, 'priority': priority})
             return dict(self.db.execute('SELECT * FROM work_items WHERE id=?', (item_id,)).fetchone())
 
     def items(self, kind=None):
@@ -452,18 +698,30 @@ class Store(CommandStore):
         return execution, policy
 
     def claim(self, kind, worker, ttl=1800, limit=3, item_id=None, *,
-              before_claim=None, request=None):
+              before_claim=None, request=None, attempt_id=None):
         self._ttl(ttl)
         if (not isinstance(worker, str) or not worker
                 or (limit is not None and (isinstance(limit, bool)
                     or not isinstance(limit, int) or limit < 1))):
             raise ValueError('worker and positive integer limit are required')
+        if request is not None:
+            previous = self.claim_replay(request)
+            if previous is not None:
+                return previous if before_claim is not None else previous[0]
         now = time.time()
+        request_id = (request[1] if isinstance(request, (list, tuple))
+                      and len(request) >= 2 else (attempt_id or uuid.uuid4().hex))
+        attempt_key = self.record_schedule_trigger(request_id, kind, worker,
+                                                  item_id, occurred_at=now,
+                                                  machine_id=(request[0]
+                                                              if isinstance(request, (list, tuple))
+                                                              and request else None))
         created_locks = []
         stolen = []
         stolen_ids = set()
         execution_id, token = None, None
         result = None
+        saw_candidate = False
         # Directed claims (item_id given) that lose to a resource conflict
         # report who holds the blocking resources (issue #254) — the generic
         # "unavailable" wording hid the real blocker and its unlock time.
@@ -489,6 +747,11 @@ class Store(CommandStore):
                 blocked = self._capacity_blocked(active, kind, limit, now)
                 if blocked is not None:
                     self.last_blocked = blocked
+                    self.record_lifecycle_event(
+                        attempt_key + ':blocked', 'schedule.blocked',
+                        item_key=item_id if isinstance(item_id, str) else None,
+                        source='control_plane.claim', occurred_at=now,
+                        payload={'reason': 'parallel_capacity', 'holders': blocked})
                     return None
                 query = "SELECT * FROM work_items WHERE kind=? AND state='READY'"
                 args = [kind]
@@ -502,6 +765,13 @@ class Store(CommandStore):
                     if meta and (not isinstance(current, dict) or current.get(item['key']) != item['version']):
                         self.db.execute("UPDATE work_items SET state='CANCELLED' WHERE id=?", (item['id'],))
                         continue
+                    saw_candidate = True
+                    self.record_lifecycle_event(
+                        attempt_key + ':planned:' + item['id'], 'schedule.planned',
+                        item_id=item['id'], item_key=item['key'],
+                        source='control_plane.claim', occurred_at=now,
+                        payload={'loop': kind, 'priority': item['priority'],
+                                 'version': item['version']})
                     resources = json.loads(item['resources'])
                     blockers = [row for row in active
                                 if row['id'] not in stolen_ids
@@ -561,6 +831,18 @@ class Store(CommandStore):
                             'INSERT INTO claim_requests VALUES (?,?,?,?,?)',
                             (*request, _json(policy), execution_id))
                     self.event('execution.claimed', {'id': execution_id, 'item_id': item['id'], 'token': token})
+                    self.record_lifecycle_event(
+                        '%s:claimed' % (attempt_key,), 'schedule.claimed',
+                        item_id=item['id'], item_key=item['key'],
+                        execution_id=execution_id, source='control_plane.claim',
+                        occurred_at=now,
+                        payload={'worker': worker, 'loop': kind, 'token': token})
+                    self.record_lifecycle_event(
+                        'execution:%s:claimed' % execution_id, 'execution.claimed',
+                        item_id=item['id'], item_key=item['key'],
+                        execution_id=execution_id, source='control_plane.claim',
+                        occurred_at=now,
+                        payload={'worker': worker, 'loop': kind, 'token': token})
                     result = dict(self.db.execute('SELECT * FROM executions WHERE id=?', (execution_id,)).fetchone())
                     # The report payload column is definitionally null at claim
                     # time and must not leak into the response: sessions read
@@ -569,6 +851,22 @@ class Store(CommandStore):
                     # 2026-10-08/09). Every carrier sits on this row.
                     result.pop('result', None)
                     break
+                if result is None and not self.db.in_transaction:
+                    # The empty or blocked result is written before commit;
+                    # this fallback is defensive for custom store wrappers.
+                    self.record_lifecycle_event(
+                        attempt_key + ':no_work', 'schedule.no_work',
+                        item_key=item_id if isinstance(item_id, str) else None,
+                        source='control_plane.claim', occurred_at=now,
+                        payload={'loop': kind, 'reason': 'no_ready_item'})
+                elif result is None:
+                    event_type = 'schedule.blocked' if saw_candidate else 'schedule.no_work'
+                    reason = 'resource_conflict' if saw_candidate else 'no_ready_item'
+                    self.record_lifecycle_event(
+                        attempt_key + ':result', event_type,
+                        item_key=item_id if isinstance(item_id, str) else None,
+                        source='control_plane.claim', occurred_at=now,
+                        payload={'loop': kind, 'reason': reason})
             # Terminal states commit before any lock file moves: a crash here
             # leaves blocking locks, never a live execution without its files.
             # Both the claimed and the empty outcome pass through here, so
@@ -576,13 +874,14 @@ class Store(CommandStore):
             for victim_id, victim_token, victim_resources in stolen:
                 self._release_locks(victim_resources, victim_id, victim_token)
             return (result, policy) if before_claim is not None else result
-        except BaseException:
+        except BaseException as exc:
             # Only remove complete ownership records from this attempted claim.
             # A crash during mkdir/owner write intentionally leaves an orphan;
             # stolen victims stay untouched because their terminalization
             # rolls back with the transaction.
             if execution_id is not None:
                 self._release_locks(created_locks, execution_id, token)
+            self.record_schedule_failure(attempt_key, item_id, exc)
             raise
 
     @staticmethod
@@ -622,13 +921,21 @@ class Store(CommandStore):
     def _cancel_victim_locked(self, victim, stolen_by, worker):
         """Transaction-scoped steal of an expired, outbox-clean execution."""
         self.db.execute("UPDATE executions SET state='CANCELLED' WHERE id=?", (victim['id'],))
-        self._requeue_or_cancel_item(victim['item_id'])
+        self._requeue_or_cancel_item(victim['item_id'], execution_id=victim['id'],
+                                     reason='lease_stolen')
         self.db.execute('DELETE FROM leases WHERE execution_id=?', (victim['id'],))
         self.event('execution.stolen', {'id': victim['id'], 'stolen_by': stolen_by, 'worker': worker})
+        item = self.db.execute('SELECT key FROM work_items WHERE id=?',
+                               (victim['item_id'],)).fetchone()
+        self.record_lifecycle_event(
+            'execution:%s:cancelled' % victim['id'], 'execution.cancelled',
+            item_id=victim['item_id'], item_key=item['key'],
+            execution_id=victim['id'], source='control_plane.claim',
+            payload={'reason': 'lease_stolen', 'stolen_by': stolen_by})
         return json.loads(self.db.execute('SELECT resources FROM work_items WHERE id=?',
                                           (victim['item_id'],)).fetchone()['resources'])
 
-    def _requeue_or_cancel_item(self, item_id):
+    def _requeue_or_cancel_item(self, item_id, execution_id=None, reason='execution_cancelled'):
         """Requeue a dead round only while its input remains current.
 
         Standalone stores without a sync map retain the legacy successor check.
@@ -645,6 +952,12 @@ class Store(CommandStore):
             (item['key'], item_id)).fetchone()
         state = 'CANCELLED' if successor else 'READY'
         self.db.execute('UPDATE work_items SET state=? WHERE id=?', (state, item_id))
+        if state == 'READY' and execution_id:
+            self.record_lifecycle_event(
+                'work-item:%s:requeued-by:%s' % (item_id, execution_id),
+                'work_item.requeued', item_id=item_id, item_key=item['key'],
+                execution_id=execution_id, source='control_plane.requeue',
+                payload={'reason': reason})
 
     def guard(self, execution, token):
         if isinstance(token, bool) or not isinstance(token, int):
@@ -731,6 +1044,16 @@ class Store(CommandStore):
             self.event('handler_wait.parked', {'key': key, 'execution': execution, 'conditions': wait})
         self.db.execute('DELETE FROM leases WHERE execution_id=?', (execution,))
         self.event('execution.derived', {'id': execution, 'state': 'SUCCEEDED'})
+        item_key = self.db.execute('SELECT key FROM work_items WHERE id=?',
+                                   (row['item_id'],)).fetchone()['key']
+        self.record_lifecycle_event(
+            'execution:%s:finished' % execution, 'execution.finished',
+            item_id=row['item_id'], item_key=item_key, execution_id=execution,
+            source='control_plane.finalize',
+            payload={'execution_state': 'SUCCEEDED',
+                     'business_outcome': result.get('decision'),
+                     'waiting': bool(wait),
+                     'delivery_state': 'WAITING' if wait else 'DELIVERED'})
         return resources
 
     def clean_source(self, value):
@@ -777,6 +1100,10 @@ class Store(CommandStore):
             self.db.execute("UPDATE work_items SET state='CANCELLED' WHERE id=?", (item['id'],))
             self.db.execute('DELETE FROM leases WHERE execution_id=?', (e['id'],))
             self.event('execution.stale_cancelled', {'id': e['id'], 'key': item['key']})
+            self.record_lifecycle_event(
+                'execution:%s:cancelled' % e['id'], 'execution.cancelled',
+                item_id=item['id'], item_key=item['key'], execution_id=e['id'],
+                source='control_plane.sync', payload={'reason': 'stale_input'})
             resources = json.loads(item['resources'])
         self._release_locks(resources, e['id'], e['token'])
 
@@ -877,9 +1204,17 @@ class Store(CommandStore):
             resources = self.finalize_locked(execution)
             if resources is None:
                 self.db.execute("UPDATE executions SET state='CANCELLED' WHERE id=?", (execution,))
-                self._requeue_or_cancel_item(row['item_id'])
+                self._requeue_or_cancel_item(row['item_id'], execution_id=execution,
+                                             reason='expired_without_delivered_report')
                 self.db.execute('DELETE FROM leases WHERE execution_id=?', (execution,))
                 self.event('execution.swept', {'id': execution, 'state': 'CANCELLED'})
+                item_key = self.db.execute('SELECT key FROM work_items WHERE id=?',
+                                           (row['item_id'],)).fetchone()['key']
+                self.record_lifecycle_event(
+                    'execution:%s:cancelled' % execution, 'execution.cancelled',
+                    item_id=row['item_id'], item_key=item_key, execution_id=execution,
+                    source='control_plane.sweep',
+                    payload={'reason': 'expired_without_delivered_report'})
                 resources = json.loads(self.db.execute('SELECT resources FROM work_items WHERE id=?',
                                                        (row['item_id'],)).fetchone()['resources'])
         self._release_locks(resources, execution, row['token'])

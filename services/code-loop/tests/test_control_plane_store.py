@@ -66,6 +66,138 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.guard(execution['id'], execution['token'])
 
+    def test_schedule_attempt_and_empty_outcome_are_append_only_and_replay_safe(self):
+        request = ('machine-1', 'a' * 32, '["handler",null,null]')
+        self.assertIsNone(self.store.claim('handler', 'machine-1/handler', request=request))
+        first = self.store.lifecycle_events_after()
+        self.assertEqual(['schedule.triggered', 'schedule.no_work'],
+                         [event['event_type'] for event in first])
+        self.assertTrue(all(event['project_id'] == 'unknown' for event in first))
+
+        # A retried empty request is one scheduling attempt, not a second
+        # empty result. The history stays append-only and source-keyed.
+        self.assertIsNone(self.store.claim('handler', 'machine-1/handler', request=request))
+        second = self.store.lifecycle_events_after()
+        self.assertEqual([event['event_key'] for event in first],
+                         [event['event_key'] for event in second])
+        schedule = self.store.lifecycle_metrics()['scheduling_attempts']
+        self.assertEqual(1, schedule['triggered'])
+        self.assertEqual(1, schedule['no_work'])
+        self.assertEqual(1.0, schedule['outcome_coverage'])
+
+    def test_lifecycle_events_record_queue_claim_start_and_business_finish(self):
+        self.store.project_id = 'helloimcx/skills'
+        item = self.item(key='issue:42', resources=['issue-42'])
+        execution = self.store.claim('handler', 'worker', request=('machine', 'b' * 32, 'fp'))
+        self.assertIsNotNone(execution)
+        with self.store.transaction():
+            self.store.db.execute('UPDATE executions SET result=? WHERE id=?',
+                                  (json.dumps({'decision': 'BLOCKED'}), execution['id']))
+            self.store.finalize_locked(execution['id'])
+
+        events = self.store.lifecycle_events_after()
+        by_type = {event['event_type']: event for event in events}
+        self.assertIn('work_item.queued', by_type)
+        self.assertIn('schedule.planned', by_type)
+        self.assertIn('schedule.claimed', by_type)
+        self.assertIn('execution.finished', by_type)
+        self.assertEqual('BLOCKED', by_type['execution.finished']['payload']['business_outcome'])
+        self.assertEqual('SUCCEEDED', by_type['execution.finished']['payload']['execution_state'])
+
+        self.assertEqual(1, self.store.append_progress(execution['id'], [{
+            'seq': 1, 'session_id': 'child-1', 'parent_session_id': 'parent-1',
+            'task_type': 'subagent_child'}]))
+        self.assertEqual(0, self.store.append_progress(execution['id'], [{
+            'seq': 1, 'session_id': 'child-1', 'parent_session_id': 'parent-1',
+            'task_type': 'subagent_child'}]))
+        linked = [e for e in self.store.lifecycle_events_after()
+                  if e['event_type'] == 'agent.session_linked']
+        self.assertEqual(1, len(linked))
+        self.assertEqual('child-1', linked[0]['session_id'])
+        self.assertEqual('parent-1', linked[0]['parent_session_id'])
+        self.assertEqual(execution['id'], linked[0]['execution_id'])
+
+    def test_lifecycle_metrics_reports_durations_and_missing_coverage(self):
+        self.item(key='issue:42', resources=['issue-42'])
+        execution = self.store.claim('handler', 'worker')
+        with self.store.transaction():
+            self.store.db.execute('UPDATE executions SET result=? WHERE id=?',
+                                  (json.dumps({'decision': 'APPROVE'}), execution['id']))
+            self.store.finalize_locked(execution['id'])
+
+        missing = self.store.lifecycle_metrics()
+        self.assertEqual(1, missing['queue_wait']['known'])
+        self.assertEqual(0, missing['execution_duration']['known'])
+        self.assertEqual(1, missing['scheduling_attempts']['claimed'])
+        self.assertIn('execution_start', missing['executions'][0]['missing'])
+
+        finished = next(event for event in self.store.lifecycle_events_after()
+                        if event['event_type'] == 'execution.finished')
+        self.store.record_lifecycle_event(
+            'late-start', 'execution.started', item_key='issue:42',
+            item_id=execution['item_id'], execution_id=execution['id'],
+            source='agent.progress', occurred_at=finished['occurred_at'] - 2,
+            payload={'source_time': True})
+        complete = self.store.lifecycle_metrics()
+        self.assertEqual(1, complete['execution_duration']['known'])
+        self.assertEqual(1.0, complete['execution_duration']['coverage'])
+        self.assertAlmostEqual(2, complete['executions'][0]['execution_seconds'])
+
+    def test_lifecycle_metrics_uses_cancellation_as_execution_end(self):
+        item = self.item(key='issue:43', resources=['issue-43'])
+        execution = self.store.claim('handler', 'worker')
+        started_at = time.time()
+        self.store.record_lifecycle_event(
+            'execution:%s:started' % execution['id'], 'execution.started',
+            item_id=item['id'], item_key='issue:43', execution_id=execution['id'],
+            source='control_plane.bind', occurred_at=started_at)
+        self.store.db.execute('UPDATE executions SET expires_at=? WHERE id=?',
+                              (time.time() - 1, execution['id']))
+        self.store._sweep_one(execution['id'])
+        metrics = self.store.lifecycle_metrics()
+        self.assertEqual(1, metrics['execution_duration']['known'])
+        row = metrics['executions'][0]
+        self.assertEqual('CANCELLED', row['state'])
+        self.assertGreater(row['execution_seconds'], 0)
+
+    def test_lifecycle_event_idempotency_rejects_conflicting_replay(self):
+        event_id = self.store.record_lifecycle_event(
+            'source:one', 'schedule.triggered', source='scheduler', occurred_at=10,
+            payload={'loop': 'handler'})
+        replay_id = self.store.record_lifecycle_event(
+            'source:one', 'schedule.triggered', source='scheduler', occurred_at=11,
+            payload={'loop': 'handler'})
+        self.assertEqual(event_id, replay_id)
+        with self.assertRaisesRegex(ValueError, 'LIFECYCLE_EVENT_CONFLICT'):
+            self.store.record_lifecycle_event(
+                'source:one', 'schedule.triggered', source='scheduler', occurred_at=10,
+                payload={'loop': 'reviewer'})
+
+    def test_lifecycle_records_known_failure_code_when_claim_preflight_fails(self):
+        def stale_snapshot():
+            raise ValueError('SNAPSHOT_UNKNOWN_OR_STALE: sync required')
+
+        with self.assertRaisesRegex(ValueError, 'SNAPSHOT_UNKNOWN_OR_STALE'):
+            self.store.claim('handler', 'worker', before_claim=stale_snapshot,
+                             request=('machine', 'f' * 32, 'fingerprint'))
+        events = self.store.lifecycle_events_after()
+        self.assertIn('schedule.triggered', [event['event_type'] for event in events])
+        failure = next(event for event in events if event['event_type'] == 'schedule.failed')
+        self.assertEqual('SNAPSHOT_UNKNOWN_OR_STALE',
+                         failure['payload']['reason_code'])
+
+    def test_lifecycle_project_identity_separates_same_issue_number(self):
+        self.store.project_id = 'one/repo'
+        self.store.record_lifecycle_event('same-source', 'work_item.queued',
+                                          item_key='issue:42', source='sync')
+        self.store.project_id = 'two/repo'
+        self.store.record_lifecycle_event('same-source', 'work_item.queued',
+                                          item_key='issue:42', source='sync')
+        self.assertEqual('one/repo', self.store.lifecycle_events_after(
+            project_id='one/repo')[0]['project_id'])
+        self.assertEqual('two/repo', self.store.lifecycle_events_after(
+            project_id='two/repo')[0]['project_id'])
+
     def test_expired_execution_writes_late_until_stolen(self):
         self.item()
         execution = self.store.claim('handler', 'alice', ttl=0.01)
@@ -146,6 +278,10 @@ class StoreTests(unittest.TestCase):
             try:
                 self.assertIn('last_seen_at', {r[1] for r in store.db.execute(
                     'PRAGMA table_info(executions)')})
+                self.assertIn('lifecycle_events', {r[0] for r in store.db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'" )})
+                self.assertEqual(0, store.db.execute(
+                    'SELECT COUNT(*) FROM lifecycle_events').fetchone()[0])
                 self.assertIsNone(store.db.execute(
                     "SELECT last_seen_at FROM executions WHERE id='e1'").fetchone()[0])
             finally:
@@ -228,6 +364,15 @@ class StoreTests(unittest.TestCase):
             self.assertEqual('CANCELLED', self.collapse(execution_id)['state'])
         self.assertEqual('READY', self.store.db.execute(
             'SELECT state FROM work_items WHERE id=?', (item1['id'],)).fetchone()[0])
+        cancellations = [event for event in self.store.lifecycle_events_after()
+                         if event['event_type'] == 'execution.cancelled']
+        self.assertEqual(2, len(cancellations))
+        self.assertTrue(all(event['payload']['reason'] ==
+                            'expired_without_delivered_report'
+                            for event in cancellations))
+        requeues = [event for event in self.store.lifecycle_events_after()
+                    if event['event_type'] == 'work_item.requeued']
+        self.assertEqual(2, len(requeues))
         self.assertEqual(0, self.store.db.execute(
             'SELECT COUNT(*) FROM leases WHERE execution_id=?',
             (legacy['id'],)).fetchone()[0])

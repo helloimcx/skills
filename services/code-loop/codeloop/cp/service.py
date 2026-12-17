@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import re
 import time
+from uuid import uuid4
 
 from . import evidence as evidence_mod
 from . import gate as gate_mod
@@ -28,7 +29,8 @@ def dump(value):
 class Service(CommandLedgerMixin):
     def __init__(self, config, platform=None, authorization=None):
         self.cfg = config
-        self.store = Store(config['state_dir'])
+        project_id = (config.get('platform') or {}).get('repo') or 'unknown'
+        self.store = Store(config['state_dir'], project_id=project_id)
         self._platform = platform
         self._platform_config = config['platform']
         # The CP server injects its registry decision here: machine
@@ -654,42 +656,61 @@ class Service(CommandLedgerMixin):
         # In-process CLI still has no server-side background refresher.
         worker = (worker or '').strip() or default_worker(loop)
         self._check_claim(loop)
+        attempt_id = uuid4().hex
+        attempt_key = self.store.record_schedule_trigger(attempt_id, loop, worker, item_id)
         try:
-            self.fresh()
-        except ValueError:
-            self.sync()
-        self._check_claim_item(item_id)
-        self._prepare_claim()
-        execution = self.store.claim(loop, worker,
-                                     self.cfg['lease_seconds'] if ttl is None else ttl,
-                                     self.cfg['max_parallel'], item_id)
-        return self.store.claim_delivery(execution)
+            try:
+                self.fresh()
+            except ValueError:
+                self.sync()
+            self._check_claim_item(item_id)
+            self._prepare_claim()
+            execution = self.store.claim(
+                loop, worker, self.cfg['lease_seconds'] if ttl is None else ttl,
+                self.cfg['max_parallel'], item_id, attempt_id=attempt_id)
+            return self.store.claim_delivery(execution)
+        except Exception as exc:
+            self.store.record_schedule_failure(attempt_key, item_id, exc)
+            raise
 
     def remote_claim(self, loop, worker, item_id, ttl, request=None):
         """Never fetch GitHub facts in the request thread."""
         self._check_claim(loop)
         previous = self.store.claim_replay(request) if request is not None else None
-        if previous is None:
-            self.fresh()
-            self._prepare_claim()
-
-            def check_snapshot():
-                # Recheck inside BEGIN IMMEDIATE: sync can update both facts
-                # and repo policy between the preflight and ledger write.
+        if previous is not None:
+            return self._claim_result(*previous)
+        request_id = (request[1] if isinstance(request, (list, tuple))
+                      and len(request) >= 2 else uuid4().hex)
+        machine_id = (request[0] if isinstance(request, (list, tuple)) and request else None)
+        attempt_key = self.store.record_schedule_trigger(
+            request_id, loop, worker, item_id, machine_id=machine_id)
+        try:
+            previous = self.store.claim_replay(request) if request is not None else None
+            if previous is None:
                 self.fresh()
-                self._check_claim_item(item_id)
-                cached = self.meta('exam')
-                self._repo_exam = exam.overlay(cached) if isinstance(cached, dict) else {}
-                return self.policy()
+                self._prepare_claim()
 
-            outcome = self.store.claim(loop, worker,
-                                       self.cfg['lease_seconds'] if ttl is None else ttl,
-                                       self.cfg['max_parallel'], item_id,
-                                       before_claim=check_snapshot, request=request)
-            execution, policy = outcome if outcome is not None else (None, self.policy())
-        else:
-            execution, policy = previous
-        return self._claim_result(execution, policy)
+                def check_snapshot():
+                    # Recheck inside BEGIN IMMEDIATE: sync can update both facts
+                    # and repo policy between the preflight and ledger write.
+                    self.fresh()
+                    self._check_claim_item(item_id)
+                    cached = self.meta('exam')
+                    self._repo_exam = exam.overlay(cached) if isinstance(cached, dict) else {}
+                    return self.policy()
+
+                outcome = self.store.claim(
+                    loop, worker, self.cfg['lease_seconds'] if ttl is None else ttl,
+                    self.cfg['max_parallel'], item_id,
+                    before_claim=check_snapshot, request=request,
+                    attempt_id=request_id)
+                execution, policy = outcome if outcome is not None else (None, self.policy())
+            else:
+                execution, policy = previous
+            return self._claim_result(execution, policy)
+        except Exception as exc:
+            self.store.record_schedule_failure(attempt_key, item_id, exc)
+            raise
 
     def _claim_result(self, execution, policy):
         if execution is None:
@@ -747,9 +768,18 @@ class Service(CommandLedgerMixin):
         with self.store.transaction():
             self.store.guard(eid, token)
             self.store._renew_locked(eid, self.cfg['lease_seconds'])
+            item = self.store.db.execute(
+                '''SELECT w.id,w.key FROM executions e JOIN work_items w ON w.id=e.item_id
+                    WHERE e.id=?''', (eid,)).fetchone()
             self.store.db.execute('UPDATE executions SET worktree=?,branch=?,head=? WHERE id=?',
                                   (context.get('worktree'), None, context.get('head'), eid))
             self.store.event('execution.bound', dict(context, execution_id=eid))
+            self.store.record_lifecycle_event(
+                'execution:%s:started' % eid, 'execution.started',
+                item_id=item['id'], item_key=item['key'], execution_id=eid,
+                source='control_plane.bind',
+                payload={'worktree': context.get('worktree'), 'head': context.get('head'),
+                         'task': 'GATE_REPAIR'})
         return dict(context, task='GATE_REPAIR', gate_commands=payload.get('commands') or [])
 
     def _bind_pr_guards(self, item, payload, context):
@@ -810,6 +840,12 @@ class Service(CommandLedgerMixin):
             self.store.db.execute('UPDATE executions SET worktree=?,branch=?,head=? WHERE id=?',
                                   (context['worktree'], context['branch'], context['head'], eid))
             self.store.event('execution.bound', dict(context, execution_id=eid))
+            self.store.record_lifecycle_event(
+                'execution:%s:started' % eid, 'execution.started',
+                item_id=item['id'], item_key=item['key'], execution_id=eid,
+                source='control_plane.bind',
+                payload={'worktree': context['worktree'], 'branch': context['branch'],
+                         'head': context['head'], 'task': payload.get('task')})
         # kind 随 bind 应答落进 worker 的 bind context：worker 本地 verify 据此
         # 走 verification_fast / verification 分层（resolve_verification）。
         return dict(context, kind=item['kind'])
@@ -899,6 +935,13 @@ class Service(CommandLedgerMixin):
                 raise ValueError('PUBLICATION_ALREADY_STARTED: report is frozen')
             self.store.db.execute('UPDATE executions SET result=? WHERE id=?', (dump(result), eid))
             self.store.event('execution.reported', {'execution_id': eid, 'decision': result['decision']})
+            self.store.record_lifecycle_event(
+                'execution:%s:reported' % eid, 'execution.outcome_reported',
+                item_id=item['id'], item_key=item['key'], execution_id=eid,
+                source='control_plane.report',
+                payload={'business_outcome': result['decision'],
+                         'action': result.get('action'),
+                         'has_coverage': result.get('coverage') is not None})
             self.store._renew_locked(eid, self.cfg['lease_seconds'])
         self.store.add_evidence(eid, token, 'judgment', dict(result, input_version=e['item_version'], head=e['head']))
         # Gate ledger transitions — the exit edges of "cannot judge".
