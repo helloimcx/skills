@@ -2,6 +2,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -11,6 +12,53 @@ from codeloop import preflight
 
 
 class PreflightRetryTests(unittest.TestCase):
+    def test_worker_round_preflight_checks_cp_github_and_local_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            refs = root / 'references'
+            refs.mkdir()
+            reviewer = refs / 'reviewer.md'
+            reviewer.write_text('reviewer', encoding='utf-8')
+            (refs / 'handler.md').write_text('handler', encoding='utf-8')
+            entry = root / '.agents' / 'loops' / 'handler' / 'prompt.md'
+            entry.parent.mkdir(parents=True)
+            entry.write_text('entry', encoding='utf-8')
+            row = {'repo_cwd': str(root), 'rules_doc': str(reviewer),
+                   'entry_doc': str(root / 'reviewer-entry.md'),
+                   'spawn_command': ['agent', '-p']}
+            # The registered entry doc is for reviewer only. Handler resolves
+            # its optional entry doc from the loop convention.
+            (root / 'reviewer-entry.md').write_text('reviewer entry', encoding='utf-8')
+            cp_cfg = {'platform': {'repo': 'owner/repo'},
+                      'verification': [['python', '-m', 'unittest', 'discover']],
+                      'interpreter': sys.executable}
+            calls = []
+
+            class Platform:
+                def list_issues(self, state):
+                    calls.append(('github', state))
+                    return []
+
+            result = preflight.check_worker_round(
+                cp_cfg, row, 'handler', lambda: {'enabled': True},
+                spawn_command=['agent', '-p'],
+                github_factory=lambda config: Platform(),
+                which_fn=lambda name: '/usr/bin/' + name,
+                module_probe_fn=lambda *args, **kwargs:
+                    type('Done', (), {'returncode': 0})())
+
+            self.assertEqual('READY', result['state'])
+            self.assertEqual([('github', 'open')], calls)
+
+    def test_worker_round_preflight_stops_before_github_when_cp_is_disabled(self):
+        github = patch('codeloop.preflight.GitHub')
+        with github as github_factory:
+            result = preflight.check_worker_round(
+                {'platform': {}}, {'repo_cwd': '/unused', 'rules_doc': '/unused'},
+                'handler', lambda: {'enabled': False}, ['agent'])
+        self.assertEqual('CONTROL_PLANE_DISABLED', result['code'])
+        github_factory.assert_not_called()
+
     def test_blocked_result_is_observable_and_retry_is_rate_limited(self):
         record = preflight.record_failure(
             None,

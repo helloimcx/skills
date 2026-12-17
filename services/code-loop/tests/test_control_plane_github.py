@@ -1,5 +1,6 @@
 """GitHub contract tests use real HTTP, no production network."""
 import base64
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,8 @@ import unittest
 from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+from email.message import Message
+from urllib.error import HTTPError
 
 for p in (str(Path(__file__).resolve().parents[1]),
           str(Path(__file__).resolve().parents[1] / "scripts")):
@@ -17,6 +20,7 @@ for p in (str(Path(__file__).resolve().parents[1]),
 
 from codeloop.cp import runtime
 from codeloop.cp.github import GitHub, GitHubError
+from codeloop import preflight
 
 
 def issue(n, **extra):
@@ -105,6 +109,31 @@ class GitHubAdapterTests(unittest.TestCase):
         self.assertEqual('code-loop', h.get('User-Agent'))
         self.assertEqual('2022-11-28', h.get('X-GitHub-Api-Version'))
         self.assertIn('application/vnd.github', h.get('Accept', ''))
+
+    def test_403_rate_limit_headers_are_sanitized_for_preflight(self):
+        for header, value in (('X-RateLimit-Remaining', '0'), ('Retry-After', '12')):
+            with self.subTest(header=header):
+                headers = Message()
+                headers[header] = value
+                headers['X-RateLimit-Reset'] = '987654321'
+                error = HTTPError(self.client.root + '/issues', 403, 'Forbidden',
+                                  headers, io.BytesIO(b'ignored'))
+                with mock.patch.object(self.client, '_read_or_write', side_effect=error):
+                    with self.assertRaisesRegex(
+                            GitHubError, 'HTTP_STATUS_403_RATE_LIMITED') as caught:
+                        self.client._request('/issues')
+                self.assertNotIn('987654321', str(caught.exception))
+                self.assertEqual('RATE_LIMITED', preflight.classify_error(
+                    'github_api', caught.exception)['code'])
+
+    def test_403_without_rate_limit_headers_remains_permission_denied(self):
+        error = HTTPError(self.client.root + '/issues', 403, 'Forbidden', Message(),
+                          io.BytesIO(b'ignored'))
+        with mock.patch.object(self.client, '_read_or_write', side_effect=error):
+            with self.assertRaisesRegex(GitHubError, 'HTTP_STATUS_403$') as caught:
+                self.client._request('/issues')
+        self.assertEqual('PERMISSION_DENIED', preflight.classify_error(
+            'github_api', caught.exception)['code'])
 
     def test_complete_snapshot(self):
         self.routes[('GET', '/issues', 1)] = [issue(1)]

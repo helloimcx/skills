@@ -14,6 +14,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .cp.github import GitHub
+
 INITIAL_RETRY_SECONDS = 300.0
 MAX_RETRY_SECONDS = 6 * 60 * 60.0
 RESULT_TTL_SECONDS = 15 * 60.0
@@ -102,6 +104,9 @@ def classify_error(source, exc):
     if 'http_status_401' in message or 'token missing' in message:
         code, state, step = ('AUTH_FAILED', 'BLOCKED',
                              'Refresh the repository credential and retry.')
+    elif 'http_status_403_rate_limited' in message:
+        code, state, step = ('RATE_LIMITED', 'BLOCKED',
+                             'Wait for the platform rate limit window, then retry.')
     elif 'http_status_403' in message:
         code, state, step = ('PERMISSION_DENIED', 'BLOCKED',
                              'Grant the required repository permission and retry.')
@@ -131,6 +136,62 @@ def classify_error(source, exc):
         code, state, step = ('PROBE_UNCONFIRMED', 'UNKNOWN',
                              'Inspect the recorded source and retry after the probe issue is resolved.')
     return {'state': state, 'code': code, 'source': source, 'next_step': step}
+
+
+def check_worker_round(cp_cfg, registration, loop, status_fn, spawn_command,
+                       github_factory=None, which_fn=None,
+                       module_probe_fn=None):
+    """Read-only dependency checks before a worker claims or spawns a round.
+
+    Dashboard and typed worker-task dispatches bypass ``trigger.run``. Keep
+    their pre-claim checks aligned with its CP, GitHub, prompt, runtime, and
+    verification checks so an unavailable dependency cannot consume a lease
+    or model session.
+    """
+    try:
+        status = status_fn()
+    except Exception as exc:  # noqa: BLE001 — return a stable probe result
+        return classify_error('control_plane', exc)
+    if not isinstance(status, dict) or not isinstance(status.get('enabled'), bool):
+        return {'state': 'UNKNOWN', 'code': 'CONTROL_PLANE_STATUS_UNKNOWN',
+                'source': 'control_plane',
+                'next_step': 'Inspect Control Plane status access and retry.'}
+    if not status['enabled']:
+        return {'state': 'BLOCKED', 'code': 'CONTROL_PLANE_DISABLED',
+                'source': 'control_plane',
+                'next_step': 'Enable the registered project in Control Plane, then retry.'}
+
+    try:
+        platform = (github_factory or GitHub)(cp_cfg['platform'])
+        platform.list_issues(state='open')
+    except Exception as exc:  # noqa: BLE001 — persist only a stable cause
+        return classify_error('github_api', exc)
+
+    repo = Path(registration.get('repo_cwd') or '').resolve()
+    if loop == 'reviewer':
+        rules_doc = Path(registration.get('rules_doc') or '')
+        entry_doc = Path(registration.get('entry_doc') or '')
+    else:
+        rules_doc = Path(registration.get('rules_doc') or '').parent / ('%s.md' % loop)
+        candidate = repo / '.agents' / 'loops' / loop / 'prompt.md'
+        entry_doc = candidate if candidate.is_file() else rules_doc
+    if not rules_doc.is_file() or not entry_doc.is_file():
+        return {'state': 'BLOCKED', 'code': 'PROMPT_INPUT_MISSING',
+                'source': 'prompt_files',
+                'next_step': 'Restore the current round prompt documents, then retry.'}
+
+    prompt_cfg = {
+        'repo_cwd': str(repo),
+        'rules_doc': str(rules_doc),
+        'entry_doc': str(entry_doc),
+        'spawn': {'command': list(spawn_command or [])},
+    }
+    try:
+        return check_local_dependencies(
+            prompt_cfg, cp_cfg, which_fn=which_fn,
+            module_probe_fn=module_probe_fn)
+    except Exception as exc:  # noqa: BLE001 — unknown probes stay distinguishable
+        return classify_error('local_dependencies', exc)
 
 
 def check_local_dependencies(cfg, cp_cfg, which_fn=None, module_probe_fn=None):

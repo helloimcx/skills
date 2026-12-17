@@ -148,11 +148,17 @@ class GitHub:
                 return {}
             return json.loads(raw_bytes.decode('utf-8'))
         except HTTPError as exc:
-            # Preserve only the numeric status for preflight classification;
-            # never retain the platform response body or credential-bearing URL.
+            # Preserve only a sanitized rate-limit signal and numeric status
+            # for preflight classification; never retain header values, body,
+            # or a credential-bearing URL.
             code = int(exc.code)
+            headers = exc.headers or {}
+            rate_limited = (
+                str(headers.get('X-RateLimit-Remaining', '')).strip() == '0'
+                or bool(headers.get('Retry-After')))
             exc.close()
-            raise GitHubError('HTTP_STATUS_%d' % code) from None
+            suffix = '_RATE_LIMITED' if code == 403 and rate_limited else ''
+            raise GitHubError('HTTP_STATUS_%d%s' % (code, suffix)) from None
         except (URLError, OSError, ValueError, http.client.HTTPException) as exc:
             # Do not expose tokens or server bodies. Never automatically retry writes.
             if isinstance(exc, URLError):

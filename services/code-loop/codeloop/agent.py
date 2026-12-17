@@ -346,7 +346,15 @@ class WorkerAgent(SpawnWatchMixin):
             row = self._checked_registration(project)
             _PRECLAIM_CHECKS.get(action, _no_requirement)(row)
             cfg = self.cfg_factory(project, row)
-            coordinator = review_round.RemoteCoordinator(self.worker_factory(cfg),
+            worker = self.worker_factory(cfg)
+            project_cfg = review_round.cp_config(row, self.projects_root, project)
+            preflight = trigger.preflight_mod.check_worker_round(
+                project_cfg, row, ROUND_LOOPS[action], worker.status,
+                spawn_command)
+            if preflight.get('state') != 'READY':
+                raise review_round.PrepareError(
+                    503, 'PREFLIGHT_BLOCKED: %s' % preflight.get('code', 'UNKNOWN'))
+            coordinator = review_round.RemoteCoordinator(worker,
                                                          loop=ROUND_LOOPS[action])
             claim = review_round.prepare_round(
                 coordinator, cfg, number, git_fn=self.git_fn)

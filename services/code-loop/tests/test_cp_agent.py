@@ -17,6 +17,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import sys as _sys
 from pathlib import Path as _Path
@@ -117,6 +118,16 @@ class AgentGuardTests(unittest.TestCase):
                                               'worktree_root': str(self.root / 'wt')},
             worker_factory=lambda cfg: self.worker,
             follow_fn=lambda *a, **k: None)   # reporting is out of scope here
+        self.cp_cfg_patch = patch.object(
+            review_round, 'cp_config', return_value={})
+        self.cp_cfg_patch.start()
+        self.addCleanup(self.cp_cfg_patch.stop)
+        self.preflight_patch = patch.object(
+            agent_mod.trigger.preflight_mod, 'check_worker_round',
+            return_value={'state': 'READY', 'code': 'PREFLIGHT_READY',
+                          'source': 'local', 'next_step': 'Continue.'})
+        self.preflight_patch.start()
+        self.addCleanup(self.preflight_patch.stop)
         self.row = registration(self.root, self.cli)
         self.worker = ScriptedWorker()
 
@@ -580,6 +591,16 @@ class AgentEndToEndTests(unittest.TestCase):
             registration_loader=lambda project: registration(self.cfg_dir, self.cli),
             cfg_factory=lambda project, row: self.worker.cfg,
             follow_fn=lambda *a, **k: None)   # reporting is out of scope here
+        self.cp_cfg_patch = patch.object(
+            review_round, 'cp_config', return_value={})
+        self.cp_cfg_patch.start()
+        self.addCleanup(self.cp_cfg_patch.stop)
+        self.preflight_patch = patch.object(
+            agent_mod.trigger.preflight_mod, 'check_worker_round',
+            return_value={'state': 'READY', 'code': 'PREFLIGHT_READY',
+                          'source': 'local', 'next_step': 'Continue.'})
+        self.preflight_patch.start()
+        self.addCleanup(self.preflight_patch.stop)
 
     @staticmethod
     def git(root, *args):
