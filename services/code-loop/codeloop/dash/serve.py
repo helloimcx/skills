@@ -257,7 +257,10 @@ def operator_ledger(db, query=None):
         for row in db.execute(
                 'SELECT * FROM operator_runs WHERE signal_id IN (%s) '
                 'ORDER BY started_at' % marks, ids):
-            runs.setdefault(row['signal_id'], []).append(dict(row))
+            run = dict(row)
+            result = _json.loads(run['result']) if run.get('result') else {}
+            run['model_metrics'] = result.get('model_metrics')
+            runs.setdefault(row['signal_id'], []).append(run)
     rows = []
     for s in signals:
         signal = dict(s)
@@ -276,13 +279,15 @@ def operator_ledger(db, query=None):
             out.update({'agent': run.get('agent'), 'model': run.get('model'),
                         'started_at': run['started_at'], 'ended_at': run.get('ended_at'),
                         'run_state': run['state'],
+                        'model_metrics': result.get('model_metrics'),
                         'outcome': result.get('outcome'),
                         'diagnosis': result.get('diagnosis'),
                         'actions': result.get('actions', []),
                         'evidence': result.get('evidence', [])})
         else:
             out.update({'agent': None, 'model': None, 'started_at': None,
-                        'ended_at': None, 'run_state': None, 'outcome': None,
+                        'ended_at': None, 'run_state': None,
+                        'model_metrics': None, 'outcome': None,
                         'diagnosis': None, 'actions': [], 'evidence': []})
         rows.append(out)
     return {'ok': True, 'total': total, 'rows': rows}

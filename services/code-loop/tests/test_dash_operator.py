@@ -65,6 +65,41 @@ class MirrorTests(unittest.TestCase):
         finally:
             store.db.close()
 
+    def test_operator_ledger_exposes_attempt_metrics_and_unknown_usage(self):
+        from codeloop.dash import serve
+        store = op_store.open_store(self.home)
+        metrics = {'actual_agent': 'opencode', 'actual_model': 'kimi-for-coding/k3',
+                   'retry_count': 1, 'failure_class': 'rate_limited',
+                   'input_tokens': None, 'output_tokens': None, 'cost': None,
+                   'usage_status': 'unknown',
+                   'attempts': [{'attempt': 1, 'agent': 'claude', 'model': 'sonnet',
+                                 'duration_seconds': 2.0,
+                                 'failure_class': 'rate_limited'},
+                                {'attempt': 2, 'agent': 'opencode',
+                                 'model': 'kimi-for-coding/k3',
+                                 'duration_seconds': 5.0, 'failure_class': None}]}
+        try:
+            item, _ = op_store.put_signal(store, source='alert', kind='loop_stall',
+                                          key='metric-k1', payload={'message': 'stall'},
+                                          org_repo='mocx__skills', severity='high')
+            store.db.execute('''INSERT INTO executions (id,item_id,worker,token,
+                expires_at,state,worktree,branch,head,result,item_version,created_at)
+                VALUES ('metric-e1',?,'runner-host/operator',1,?,'SUCCEEDED',
+                NULL,NULL,NULL,?,'v',?)''',
+                (item['id'], time.time() + 999.0,
+                 json.dumps({'outcome': 'RESOLVED', 'model_metrics': metrics}),
+                 time.time()))
+            collect.collect_operator(self.db, home=self.home)
+            row = serve.operator_ledger(self.db)['rows'][0]
+            self.assertEqual(row['model_metrics']['actual_model'],
+                             'kimi-for-coding/k3')
+            self.assertEqual(row['model_metrics']['retry_count'], 1)
+            self.assertIsNone(row['model_metrics']['cost'])
+            self.assertEqual(row['model_metrics']['usage_status'], 'unknown')
+            self.assertEqual(row['rounds'][0]['model_metrics']['retry_count'], 1)
+        finally:
+            store.db.close()
+
     def test_collect_operator_prunes_rows_outside_window(self):
         """Rows older than the window are pruned, not retained forever
         (review MINOR-2: the mirror used to DELETE+INSERT the whole history).

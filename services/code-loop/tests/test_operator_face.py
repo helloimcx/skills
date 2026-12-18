@@ -5,6 +5,7 @@ import sys as _sys
 import tempfile
 import unittest
 from pathlib import Path as _Path
+from unittest import mock
 
 for _p in (str(_Path(__file__).resolve().parents[1]),
            str(_Path(__file__).resolve().parents[1] / "scripts")):
@@ -47,11 +48,20 @@ class FaceRoundBase(unittest.TestCase):
 
 class ActTests(FaceRoundBase):
     def test_wired_verbs_execute_and_audit(self):
-        receipt = face.act(self.store, self.claim['id'], self.claim['token'],
-                           'no_op')
+        seen = []
+        def execute(*_args):
+            seen.append(self.store.db.execute(
+                "SELECT 1 FROM events WHERE kind='operator.act_started' "
+                "AND payload LIKE ?",
+                ('%' + self.claim['id'] + '%',)).fetchone() is not None)
+            return {'ok': True}
+        with mock.patch.object(face, '_execute', side_effect=execute):
+            receipt = face.act(self.store, self.claim['id'], self.claim['token'],
+                               'sweep_expired')
         self.assertTrue(receipt['ok'])
+        self.assertEqual(seen, [True])
         events = face._act_events(self.store, self.claim['id'])
-        self.assertEqual([e['verb'] for e in events], ['no_op'])
+        self.assertEqual([e['verb'] for e in events], ['sweep_expired'])
 
     def test_sweep_expired_counts(self):
         receipt = face.act(self.store, self.claim['id'], self.claim['token'],
@@ -80,11 +90,21 @@ class ReportTests(FaceRoundBase):
         face.report(self.store, self.claim['id'], self.claim['token'], result)
 
     def test_valid_report_finalizes(self):
+        face.record_model_attempt(self.store, self.claim['id'], attempt=1,
+                                  state='started', agent='claude',
+                                  model='sonnet')
+        face.record_model_attempt(self.store, self.claim['id'], attempt=1,
+                                  state='finished', duration_seconds=12.5)
         self.report()
         row = self.store.db.execute('SELECT * FROM executions WHERE id=?',
                                     (self.claim['id'],)).fetchone()
         self.assertEqual(row['state'], 'SUCCEEDED')
-        self.assertEqual(json.loads(row['result'])['outcome'], 'RESOLVED')
+        result = json.loads(row['result'])
+        self.assertEqual(result['outcome'], 'RESOLVED')
+        self.assertEqual(result['model_metrics']['actual_agent'], 'claude')
+        self.assertEqual(result['model_metrics']['retry_count'], 0)
+        self.assertIsNone(result['model_metrics']['input_tokens'])
+        self.assertEqual(result['model_metrics']['usage_status'], 'unknown')
 
     def test_bad_outcome_rejected(self):
         with self.assertRaises(ValueError) as caught:
