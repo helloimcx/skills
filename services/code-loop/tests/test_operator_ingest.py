@@ -50,6 +50,24 @@ class ConfigTests(unittest.TestCase):
         c = cfg(agent='claude', model=None)
         self.assertEqual(c['agent'], 'claude')
 
+    def test_fallback_routes_are_explicit_validated_and_bounded(self):
+        c = cfg(agent='claude', fallback_models=[
+            {'agent': 'opencode', 'model': 'kimi-for-coding/k3'}])
+        self.assertEqual(c['fallback_models'], ({'agent': 'opencode',
+                                                  'model': 'kimi-for-coding/k3'},))
+        with self.assertRaisesRegex(ValueError, 'fallback_models'):
+            cfg(fallback_models=[{'agent': 'not-a-runner', 'model': None}])
+        with self.assertRaisesRegex(ValueError, 'fallback_models'):
+            cfg(fallback_models=[{'agent': 'claude', 'model': None},
+                                 {'agent': 'claude', 'model': None}])
+
+    def test_retry_budget_has_safe_bounds(self):
+        c = cfg(max_attempts=2, idle_timeout_seconds=60,
+                attempt_timeout_seconds=300, retry_backoff_seconds=0)
+        self.assertEqual(c['max_attempts'], 2)
+        with self.assertRaisesRegex(ValueError, 'max_attempts'):
+            cfg(max_attempts=99)
+
 
 class IngestAlertTests(unittest.TestCase):
     def setUp(self):
@@ -71,6 +89,20 @@ class IngestAlertTests(unittest.TestCase):
             encoding='utf-8').splitlines()[-1])
         self.assertEqual(log['decision'], 'fired')
         self.assertEqual(log['source'], 'alert')
+
+    def test_round_policy_is_carried_in_local_signal_record(self):
+        decision = self.decisions([alert()], agent='claude',
+                                  fallback_models=[
+                                      {'agent': 'opencode',
+                                       'model': 'kimi-for-coding/k3'}],
+                                  max_attempts=2, retry_backoff_seconds=0)
+        item = op_store.active_signal(self.store, 'alert', 'k1')
+        payload = json.loads(item['payload'])
+        self.assertEqual(payload['_operator_execution']['fallback_models'],
+                         [{'agent': 'opencode', 'model': 'kimi-for-coding/k3'}])
+        self.assertEqual(payload['_operator_execution']['max_attempts'], 2)
+        command = self.store.pending_commands()[0]
+        self.assertEqual((command['agent'], command['model']), ('claude', None))
 
     def test_non_whitelisted_rule_skipped(self):
         ds = self.decisions([alert(rule='needs_human_aging')])

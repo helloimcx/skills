@@ -12,6 +12,14 @@ DEFAULTS = {
     'cooldown_minutes': 30,
     'max_rounds_per_day': 12,
     'task_ttl_seconds': 7 * 86400,
+    # Model retries are opt-in: only these explicit, ordered routes may be
+    # selected after a provider failure. The attempt count, wall-time and
+    # idle budgets are all bounded before a command is enqueued.
+    'fallback_models': (),
+    'max_attempts': 3,
+    'attempt_timeout_seconds': 1200,
+    'idle_timeout_seconds': 300,
+    'retry_backoff_seconds': 5,
     # Alert rules eligible for operator rounds. needs_human_aging is
     # deliberately absent: human decisions are never agent-consumed.
     'alert_rules': ('loop_stall', 'worker_stall', 'collect_stale',
@@ -45,6 +53,23 @@ def _validate_scalars(cfg):
             or not isinstance(cfg['task_ttl_seconds'], int)
             or cfg['task_ttl_seconds'] <= 0):
         raise ValueError('operator.task_ttl_seconds must be a positive integer')
+    if (isinstance(cfg['max_attempts'], bool)
+            or not isinstance(cfg['max_attempts'], int)
+            or not 1 <= cfg['max_attempts'] <= 5):
+        raise ValueError('operator.max_attempts must be an integer from 1 to 5')
+    for name in ('attempt_timeout_seconds', 'idle_timeout_seconds'):
+        value = cfg[name]
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError('operator.%s must be a positive integer' % name)
+    if cfg['attempt_timeout_seconds'] > 1800:
+        raise ValueError('operator.attempt_timeout_seconds must not exceed 1800')
+    if cfg['idle_timeout_seconds'] >= cfg['attempt_timeout_seconds']:
+        raise ValueError('operator.idle_timeout_seconds must be less than '
+                         'attempt_timeout_seconds')
+    backoff = cfg['retry_backoff_seconds']
+    if (isinstance(backoff, bool) or not isinstance(backoff, (int, float))
+            or not 0 <= backoff <= 60):
+        raise ValueError('operator.retry_backoff_seconds must be from 0 to 60')
 
 
 def _validate_lists(cfg):
@@ -65,6 +90,26 @@ def _validate_agent(cfg):
         raise ValueError('operator.model requires operator.agent')
 
 
+def _validate_fallbacks(cfg):
+    routes = cfg['fallback_models']
+    if not isinstance(routes, (list, tuple)) or len(routes) > 4:
+        raise ValueError('operator.fallback_models must be a list of at most 4 routes')
+    normalized, seen = [], {(cfg['agent'], cfg['model'])}
+    for route in routes:
+        if not isinstance(route, dict) or set(route) != {'agent', 'model'}:
+            raise ValueError('operator.fallback_models entries need agent and model')
+        try:
+            agent, model = agent_runners.validated(route['agent'], route['model'])
+        except (TypeError, ValueError) as exc:
+            raise ValueError('operator.fallback_models route invalid: %s' % exc)
+        key = (agent, model)
+        if key in seen:
+            raise ValueError('operator.fallback_models routes must be unique')
+        seen.add(key)
+        normalized.append({'agent': agent, 'model': model})
+    cfg['fallback_models'] = tuple(normalized)
+
+
 def load_operator_config(dashboard_config):
     """Validate and merge the `operator` section; None when absent/not a map."""
     section = (dashboard_config or {}).get('operator')
@@ -83,4 +128,5 @@ def load_operator_config(dashboard_config):
     _validate_scalars(cfg)
     _validate_lists(cfg)
     _validate_agent(cfg)
+    _validate_fallbacks(cfg)
     return cfg

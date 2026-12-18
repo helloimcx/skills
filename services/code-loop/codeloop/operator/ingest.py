@@ -106,8 +106,20 @@ def check_and_record(store, cfg, *, source, kind, key, payload, org_repo='',
     if not fresh:
         return _decision(store, home, decision='stale_noop', source=source,
                          kind=kind, key=key, reason='signal no longer present')
+    # The agent receives only the signal key in its prompt. Machine-local
+    # retry policy rides with the stored signal so the executor can honor the
+    # serve host's explicit fallback routes without adding them to the prompt
+    # or relying on ambient configuration at spawn time.
+    stored_payload = dict(payload or {})
+    stored_payload['_operator_execution'] = {
+        'fallback_models': [dict(route) for route in cfg.get('fallback_models', ())],
+        'max_attempts': cfg.get('max_attempts', 3),
+        'attempt_timeout_seconds': cfg.get('attempt_timeout_seconds', 1200),
+        'idle_timeout_seconds': cfg.get('idle_timeout_seconds', 300),
+        'retry_backoff_seconds': cfg.get('retry_backoff_seconds', 5),
+    }
     item, _created = op_store.put_signal(store, source=source, kind=kind, key=key,
-                                         payload=payload, org_repo=org_repo,
+                                         payload=stored_payload, org_repo=org_repo,
                                          severity=severity, now=now)
     row = store.db.execute('SELECT rowid FROM work_items WHERE id=?',
                            (item['id'],)).fetchone()

@@ -14,6 +14,7 @@ project-credential face). Merge/deploy/restart/delete have no verb at all —
 they are WAIT_HUMAN territory by construction.
 """
 import json
+import time
 
 from . import store as op_store
 
@@ -82,7 +83,119 @@ def fail_round(store, execution, token, reason):
     past 'RUNNING'/'VERIFYING'. Issue #302 defect 1: the failed verdict now
     also recycles the parent signal item (CANCELLED + lease release), so a
     re-fired same-key signal is not wedged behind a zombie item."""
-    op_store.recycle_after_fail(store, execution, token, reason)
+    metrics = model_metrics(store, execution, close_active='failed')
+    op_store.recycle_after_fail(store, execution, token, reason,
+                                model_metrics=metrics)
+
+
+def record_model_attempt(store, execution, attempt, state, **details):
+    """Append one attempt fact to the operator event ledger.
+
+    Usage is deliberately omitted here: each runner currently exposes no
+    reliable token/cost receipt, so the final projection marks those values
+    unknown instead of treating them as zero.
+    """
+    if (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1
+            or state not in ('started', 'finished')):
+        raise ValueError('OPERATOR_MODEL_ATTEMPT_INVALID')
+    payload = dict(details, execution=execution, attempt=attempt, state=state)
+    if state == 'finished':
+        marker = '%%"execution":"%s"%%' % execution
+        with store.transaction():
+            for row in store.db.execute(
+                    "SELECT payload FROM events WHERE kind='operator.model_attempt' "
+                    'AND payload LIKE ?', (marker,)):
+                event = json.loads(row['payload'])
+                if (event.get('execution') == execution
+                        and event.get('attempt') == attempt
+                        and event.get('state') == 'finished'):
+                    return event
+            store.event('operator.model_attempt', payload)
+    else:
+        store.event('operator.model_attempt', payload)
+    return payload
+
+
+def model_metrics(store, execution, close_active=None):
+    """Read attempt events into a compact, dashboard-safe round summary."""
+    marker = '%%"execution":"%s"%%' % execution
+    rows = store.db.execute(
+        "SELECT payload FROM events WHERE kind='operator.model_attempt' "
+        'AND payload LIKE ? ORDER BY id', (marker,)).fetchall()
+    events = []
+    for row in rows:
+        event = json.loads(row['payload'])
+        if event.get('execution') == execution:
+            events.append(event)
+    starts = {}
+    finishes = {}
+    for event in events:
+        attempt = event.get('attempt')
+        if event.get('state') == 'started':
+            starts[attempt] = event
+        elif event.get('state') == 'finished':
+            finishes[attempt] = event
+    if close_active:
+        now = time.time()
+        for number, start in sorted(starts.items()):
+            if number not in finishes:
+                record_model_attempt(
+                    store, execution, number, 'finished',
+                    duration_seconds=max(0.0, now - float(start.get('started_at', now))),
+                    failure_class=None, outcome=close_active, finished_at=now)
+                finishes[number] = {'duration_seconds': max(
+                    0.0, now - float(start.get('started_at', now))),
+                    'failure_class': None, 'outcome': close_active,
+                    'finished_at': now}
+    if not starts:
+        return None
+    attempts = []
+    for number in sorted(starts):
+        start, finish = starts[number], finishes.get(number, {})
+        attempts.append({
+            'attempt': number,
+            'agent': start.get('agent'),
+            'model': start.get('model'),
+            'retry_reason': start.get('retry_reason'),
+            'duration_seconds': finish.get('duration_seconds'),
+            'failure_class': finish.get('failure_class'),
+            'outcome': finish.get('outcome'),
+        })
+    total = [item['duration_seconds'] for item in attempts
+             if isinstance(item.get('duration_seconds'), (int, float))]
+    start_times = [float(start['started_at']) for start in starts.values()
+                   if isinstance(start.get('started_at'), (int, float))]
+    end_times = [float(finish['finished_at']) for finish in finishes.values()
+                 if isinstance(finish.get('finished_at'), (int, float))]
+    failed = [item['failure_class'] for item in attempts
+              if item.get('failure_class')]
+    latest = attempts[-1]
+    return {
+        'attempts': attempts,
+        'actual_agent': latest.get('agent'),
+        'actual_model': latest.get('model'),
+        'retry_count': max(0, len(attempts) - 1),
+        'total_duration_seconds': round(max(0.0, max(end_times) - min(start_times)), 3)
+        if start_times and end_times else round(sum(total), 3),
+        'failure_class': failed[-1] if failed else None,
+        'input_tokens': None,
+        'output_tokens': None,
+        'cost': None,
+        'usage_status': 'unknown',
+    }
+
+
+def action_started(store, execution):
+    """Conservatively treat a started or completed verb as a side effect.
+
+    An action may have completed externally just before its completion event
+    was committed; retrying a model after that gap could duplicate it.
+    """
+    marker = '%"execution":"%s"%' % execution
+    rows = store.db.execute(
+        "SELECT payload FROM events WHERE kind IN ('operator.act_started',"
+        "'operator.act') AND payload LIKE ? LIMIT 1", (marker,)).fetchone()
+    return rows is not None
 
 
 def act(store, execution, token, verb, target='', detail='', now=None):
@@ -95,6 +208,9 @@ def act(store, execution, token, verb, target='', detail='', now=None):
         raise ValueError(
             'OPERATOR_VERB_NOT_WIRED: %s awaits its serve-side face; '
             'report ESCALATED_HUMAN instead' % verb)
+    store.event(SELF_PREFIX + 'act_started', {
+        'execution': execution, 'verb': verb, 'target': target,
+        'detail': detail, 'worker': row['worker']})
     receipt = _execute(store, verb, target, detail)
     store.event(SELF_PREFIX + 'act', {'execution': execution, 'verb': verb,
                                       'target': target, 'detail': detail,
@@ -172,6 +288,10 @@ def report(store, execution, token, result):
     outbox obligations for operator rounds → SUCCEEDED), lease release."""
     row = store.guard(execution, token)
     validate_report(store, execution, result)
+    result = dict(result)
+    metrics = model_metrics(store, execution, close_active='reported')
+    if metrics is not None:
+        result['model_metrics'] = metrics
     with store.transaction():
         store.db.execute('UPDATE executions SET result=? WHERE id=?',
                          (json.dumps(result, ensure_ascii=False), execution))

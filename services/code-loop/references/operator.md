@@ -2,6 +2,14 @@
 
 本文档定义 code-loop 系统中 Operator 轮（自治运维与监控治理）的查证路径、动作边界与升级分级契约。
 
+## 模型可用性与执行预算
+
+服务主机可在 `~/.code-loop/dashboard.json` 的 `operator` 配置中设置 `fallback_models`。该字段是按顺序排列的 `{ "agent": "...", "model": "..." }` 列表；只有列出的 agent/model 才能在主模型遇到模型不可用、限流、超时或无进展时启动。未配置 fallback 时，Operator 明确以失败结束，不切换到机器上检测到的其他模型。
+
+同一配置可设置 `max_attempts`（1–5，包含主模型）、`attempt_timeout_seconds`（最多 1800 秒）、`idle_timeout_seconds`（小于单次时限）和 `retry_backoff_seconds`（0–60 秒）。重试复用同一 signal 与 execution；一旦动作开始，后续模型重试会停止，避免重复执行外部动作。失败会留下模型侧原因或系统侧原因和明确终态。
+
+每轮记录实际 agent/model、每次尝试耗时、回退原因与失败类型，并在 Operator 台账和运行详情中展示。当前 runner 没有可靠的 Token 或费用回执，因此这两项明确显示为未知。
+
 ## 角色与职责
 
 Operator 是 code-loop 的 L1 机器运维协调 Agent：
