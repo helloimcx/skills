@@ -72,6 +72,37 @@ class IngestAlertTests(unittest.TestCase):
         self.assertEqual(log['decision'], 'fired')
         self.assertEqual(log['source'], 'alert')
 
+    def test_fired_round_carries_incident_id_and_repeated_fault_aggregates(self):
+        now = 10_000.0
+        first = op_ingest.check_and_record(
+            self.store, cfg(), source='alert', kind='loop_stall',
+            key='worker-1', payload={'entity': 'worker-1'}, org_repo='org__repo',
+            now=now, home=self.home)
+        first_id = first['incident_id']
+        self.store.db.execute("UPDATE work_items SET state='CANCELLED' WHERE id=?",
+                              (first['item']['id'],))
+        second = op_ingest.check_and_record(
+            self.store, cfg(), source='alert', kind='loop_stall',
+            key='worker-1', payload={'entity': 'worker-1'}, org_repo='org__repo',
+            now=now + 1_801, home=self.home)
+        self.assertEqual(second['incident_id'], first_id)
+        payload = json.loads(self.store.db.execute(
+            'SELECT payload FROM work_items WHERE id=?',
+            (second['item']['id'],)).fetchone()['payload'])
+        self.assertEqual(payload['incident_id'], first_id)
+        self.assertEqual(op_store.incident_history(self.store, first_id)['occurrences'], 2)
+
+    def test_worker_loop_resolved_closes_matching_incident(self):
+        incident_id = op_store.record_incident_occurrence(
+            self.store, project='org__repo', kind='loop_stall',
+            object_key='worker-1', source='alert', payload={}, now=1)
+        result = op_ingest.ingest_event(
+            self.store, cfg(), 'worker.loop_resolved', {'entity': 'worker-1'},
+            project='org__repo', now=2, home=self.home)
+        self.assertEqual(result['incidents_resolved'], 1)
+        self.assertEqual(op_store.incident_history(self.store, incident_id)['status'],
+                         'RESOLVED')
+
     def test_non_whitelisted_rule_skipped(self):
         ds = self.decisions([alert(rule='needs_human_aging')])
         self.assertEqual(ds[0]['decision'], 'skipped_rule')
@@ -131,6 +162,21 @@ class IngestEventTests(unittest.TestCase):
                                     now=1_000.0, home=self.home)
         self.assertEqual(ds['decision'], 'fired')
         self.assertEqual(ds['item']['key'], 'op:cp_event:sync.failed|mocx__skills|')
+
+    def test_duplicate_cp_event_is_recorded_and_dispatched_once(self):
+        event = {'entity': 'worker-1', 'event_id': 41}
+        first = op_ingest.ingest_event(
+            self.store, cfg(), 'sync.failed', event, project='mocx__skills',
+            event_id=41, now=1_000.0, home=self.home)
+        duplicate = op_ingest.ingest_event(
+            self.store, cfg(), 'sync.failed', event, project='mocx__skills',
+            event_id=41, now=1_001.0, home=self.home)
+        self.assertEqual(first['decision'], 'fired')
+        self.assertEqual(duplicate['decision'], 'skipped_duplicate')
+        history = op_store.incident_history(self.store, first['incident_id'])
+        self.assertEqual(history['occurrences'], 1)
+        self.assertEqual(len(history['events']), 1)
+        self.assertEqual(len(self.store.pending_commands()), 1)
 
     def test_exam_prefix_and_unknown_kind(self):
         ds = op_ingest.ingest_event(self.store, cfg(), 'exam.invalid', {},

@@ -44,6 +44,20 @@ def build_prompt(claim, item, rules_doc):
     execution = claim['id']
     token = claim['token']
     cli = cli_path()
+    try:
+        signal_payload = (json.loads(item.get('payload') or '{}')
+                          if isinstance(item.get('payload'), str)
+                          else item.get('payload') or {})
+    except (TypeError, ValueError):
+        signal_payload = {}
+    incident_id = signal_payload.get('incident_id')
+    history = ''
+    if incident_id:
+        history = (
+            '- incident id: %s\n'
+            '  python "%s" history --incident %s\n'
+            '  历史动作仅供参考，本轮必须重新查证当前信号和效果。\n'
+            % (incident_id, cli, incident_id))
     return (
         '你是 code-loop 的 operator 轮（CP 协调监控，L1 白名单自治）。\n'
         '先完整读规则文档：%s\n'
@@ -52,6 +66,7 @@ def build_prompt(claim, item, rules_doc):
         '- item key: %s\n'
         '- execution: %s  token: %d\n'
         '- state 目录: %s\n'
+        '%s'
         '\n'
         '查证与动作只经稳定 CLI（绝对路径；你的 cwd 是 state 目录）：\n'
         '  python "%s" status\n'
@@ -65,7 +80,7 @@ def build_prompt(claim, item, rules_doc):
         '"evidence": [...]}\n'
         '动作必须是 act 执行过的白名单动词（no_op 除外）；危险动作一律 '
         'outcome=ESCALATED_HUMAN 并留证，绝不自行执行。\n'
-        % (rules_doc, item['key'], execution, token, item_state_dir(item),
+        % (rules_doc, item['key'], execution, token, item_state_dir(item), history,
            cli, cli, execution, token, cli, execution, token, item['key']))
 
 

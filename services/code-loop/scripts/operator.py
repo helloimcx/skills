@@ -69,6 +69,25 @@ else:
             store.db.close()
 
 
+    def cmd_history(args):
+        """Print incident occurrences, action receipts, reports, and issue links."""
+        store = op_store.open_store()
+        try:
+            if args.incident:
+                found = op_store.incident_history(store, args.incident,
+                                                  limit=args.limit)
+                incidents = [found] if found else []
+            else:
+                incidents = [op_store.incident_history(store, row['id'],
+                                                       limit=args.limit)
+                             for row in op_store.recent_incidents(
+                                 store, project=args.project, limit=args.limit)]
+            print(json.dumps({'incidents': incidents}, ensure_ascii=False,
+                             indent=2))
+        finally:
+            store.db.close()
+
+
     def _data_plane_config():
         """The machine-global CP server config naming the loopback data plane
         (the same ~/.code-loop/control-plane.json the worker CLI reads). None — and
@@ -151,6 +170,10 @@ else:
         parser = argparse.ArgumentParser(prog='operator.py', description=__doc__)
         sub = parser.add_subparsers(dest='command', required=True)
         sub.add_parser('status')
+        p_history = sub.add_parser('history')
+        p_history.add_argument('--incident', help='exact incident id')
+        p_history.add_argument('--project', help='filter by org__repo key')
+        p_history.add_argument('--limit', type=int, default=20)
         p_act = sub.add_parser('act')
         p_act.add_argument('--execution', required=True)
         p_act.add_argument('--token', type=int, required=True)
@@ -164,6 +187,9 @@ else:
         args = parser.parse_args(argv)
         if args.command == 'status':
             cmd_status(args)
+            return 0
+        if args.command == 'history':
+            cmd_history(args)
             return 0
         if args.command == 'act':
             return cmd_act(args)

@@ -341,6 +341,64 @@ class OperatorConsumerTests(unittest.TestCase):
 
 
 class ExecutorTests(unittest.TestCase):
+    def test_github_create_reuses_open_issue_with_incident_marker(self):
+        marker = '<!-- code-loop-incident:%s -->' % ('a' * 64)
+        existing = {'number': 91, 'url': 'https://github.com/o/r/issues/91',
+                    'body': 'older details\n' + marker}
+        with mock.patch.object(wiring, '_github_json', return_value=[existing]), \
+                mock.patch.object(wiring, '_github', return_value={'ok': True}) as gh:
+            receipt = wiring._github_create_or_reuse_issue(
+                'o/r', 'same fault', 'new evidence\n\n' + marker)
+        self.assertTrue(receipt['reused'])
+        self.assertEqual(receipt['issue_number'], 91)
+        self.assertEqual(receipt['issue_url'], existing['url'])
+        gh.assert_called_once_with(['issue', 'comment', '91', '--repo', 'o/r',
+                                    '--body', 'new evidence'])
+
+    def test_uncertain_github_create_rechecks_before_reporting_failure(self):
+        marker = '<!-- code-loop-incident:%s -->' % ('b' * 64)
+        issue = {'number': 92, 'url': 'https://github.com/o/r/issues/92',
+                 'body': marker}
+        with mock.patch.object(wiring, '_github_json',
+                               side_effect=[[], [issue]]), \
+                mock.patch.object(wiring, '_github',
+                                  side_effect=[ValueError('timed out'),
+                                               {'ok': True}]) as gh:
+            receipt = wiring._github_create_or_reuse_issue(
+                'o/r', 'fault', 'evidence\n\n' + marker)
+        self.assertTrue(receipt['reused'])
+        self.assertEqual(receipt['issue_number'], 92)
+        self.assertEqual([call.args[0][1] for call in gh.call_args_list],
+                         ['create', 'comment'])
+
+    def test_github_create_lease_blocks_concurrent_same_incident(self):
+        home = tempfile.mkdtemp(prefix='op-issue-claim-')
+        store = op_store.open_store(home)
+        marker = '<!-- code-loop-incident:%s -->' % ('c' * 64)
+        owner = op_store.acquire_issue_claim(store, 'c' * 64)
+        try:
+            with mock.patch.object(wiring, '_github_json') as lookup, \
+                    mock.patch.object(wiring, '_github') as gh:
+                with self.assertRaisesRegex(ValueError,
+                                            'OPERATOR_GITHUB_CREATE_IN_PROGRESS'):
+                    wiring._github_create_or_reuse_issue(
+                        'o/r', 'fault', marker, lock_store=store)
+            lookup.assert_not_called()
+            gh.assert_not_called()
+        finally:
+            op_store.release_issue_claim(store, 'c' * 64, owner)
+            store.db.close()
+
+    def test_github_issue_lookup_failure_does_not_create_blindly(self):
+        marker = '<!-- code-loop-incident:%s -->' % ('d' * 64)
+        with mock.patch.object(wiring, '_github_json',
+                               side_effect=ValueError('platform unavailable')), \
+                mock.patch.object(wiring, '_github') as gh:
+            with self.assertRaisesRegex(ValueError, 'platform unavailable'):
+                wiring._github_create_or_reuse_issue(
+                    'o/r', 'fault', marker)
+        gh.assert_not_called()
+
     def test_wal_checkpoint_truncates(self):
         """wal_checkpoint：真实 sqlite WAL 文件被 TRUNCATE 回收（issue #303）。"""
         home = tempfile.mkdtemp(prefix='op-wal-')
@@ -689,6 +747,35 @@ class OperatorActCliTests(unittest.TestCase):
             finally:
                 peek.db.close()
             self.assertEqual([e['verb'] for e in events], ['no_op'])
+        finally:
+            store.db.close()
+
+    def test_history_command_returns_incident_actions_and_outcomes(self):
+        import io
+        from contextlib import redirect_stdout
+        home, store, claim = self._store_and_claim()
+        try:
+            incident_id = op_store.record_incident_occurrence(
+                store, project='mocx__skills', kind='loop_stall',
+                object_key='worker-1', source='alert', payload={}, now=1)
+            op_store.append_incident_event(
+                store, incident_id, 'report',
+                {'outcome': 'MITIGATED_WATCHING', 'evidence': ['still monitoring']},
+                execution_id=claim['id'], now=2)
+            original = op_store.open_store
+            op_store.open_store = lambda *a, **kw: store
+            try:
+                buf = io.StringIO()
+                args = type('A', (), {'incident': incident_id, 'project': None,
+                                      'limit': 20})()
+                with redirect_stdout(buf):
+                    self.mod.cmd_history(args)
+            finally:
+                op_store.open_store = original
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data['incidents'][0]['id'], incident_id)
+            self.assertEqual(data['incidents'][0]['events'][-1]['payload']['outcome'],
+                             'MITIGATED_WATCHING')
         finally:
             store.db.close()
 
