@@ -27,6 +27,7 @@ import cp_server
 from codeloop.cp.server import Coordinator
 from codeloop.dash import collect
 from codeloop.operator import face as operator_face
+from codeloop.operator import store as operator_store
 
 
 def get(base, path):
@@ -52,6 +53,20 @@ class MergedUiListenerTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.home_patch = patch.object(cp_server, 'data_home', return_value=self.root)
         self.home_patch.start()
+        self.operator_stores = []
+        self._open_operator_store = operator_store.open_store
+
+        def track_operator_store(*args, **kwargs):
+            store = self._open_operator_store(*args, **kwargs)
+            self.operator_stores.append(store)
+            return store
+
+        self.operator_store_patch = patch.object(
+            operator_store, 'open_store', side_effect=track_operator_store)
+        self.operator_store_patch.start()
+        self.operator_home_patch = patch.object(
+            operator_store, 'default_home', return_value=self.root)
+        self.operator_home_patch.start()
         self._operator_wired = set(operator_face.WIRED)
         self._operator_executor = operator_face._EXECUTOR
         self._db = collect.DEFAULT_DB
@@ -63,6 +78,10 @@ class MergedUiListenerTests(unittest.TestCase):
                                        self.root / 'registry.sqlite')
 
     def tearDown(self):
+        for store in self.operator_stores:
+            store.db.close()
+        self.operator_home_patch.stop()
+        self.operator_store_patch.stop()
         collect.DEFAULT_DB = self._db
         operator_face.WIRED.clear()
         operator_face.WIRED.update(self._operator_wired)
@@ -81,6 +100,9 @@ class MergedUiListenerTests(unittest.TestCase):
             httpd, db = cp_server._ui_listener(self.settings, self.coordinator)
         self.assertIsNotNone(httpd)
         try:
+            self.assertEqual(2, len(self.operator_stores))
+            self.assertEqual([(self.root / 'operator' / 'state').resolve()] * 2,
+                             [store.state_dir for store in self.operator_stores])
             self.assertEqual('127.0.0.1', httpd.server_address[0])
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             base = 'http://127.0.0.1:%d' % httpd.server_address[1]
