@@ -9,6 +9,12 @@ Operator 是 code-loop 的 L1 机器运维协调 Agent：
 - **自治自愈（Self-Healing）**：在白名单边界内执行确定性自愈动作。
 - **分级上报（Escalation）**：多次自愈无效或发现系统性红线时，向代码托管平台（GitHub）创建 Issue 并追加现场诊断证据。
 
+## 故障事件历史
+
+可领取信号按 `项目 + 故障类型 + 受影响对象` 生成稳定指纹。相同指纹的持续信号会汇总到同一活动事故；项目或对象不同的信号保持独立。恢复会关闭当前事故记录但保留事件，之后复发会新建一条并链接到前一条。
+
+每条事故保存信号观测、动作开始与完成时间、动作回执、轮次报告中的结果与证据，以及关联 Issue。升级前查询已有未关闭 Issue；创建请求结果不确定时先重新查询指纹标记，避免重复创建。历史记录帮助本轮诊断，但不替代对当前信号和动作效果的查证。
+
 ## 升级分级契约
 
 当系统检测到异常、超时或阻塞时，Operator 依据分级阶梯执行自愈动作或升级：
@@ -44,6 +50,10 @@ Operator 是 code-loop 的 L1 机器运维协调 Agent：
 ```bash
 # 1. 状态查证（读取 live rounds、ready signals、近期 commands）
 python scripts/operator.py status
+
+# 查询近期事故，或用当前 prompt 提供的 incident id 查询完整动作/报告历史
+python scripts/operator.py history --project <org__repo>
+python scripts/operator.py history --incident <incident_id>
 
 # 2. 动词执行（需携带本轮分配的 execution 与 token）
 python scripts/operator.py act --execution <E> --token <T> --verb <verb> [--target <target>] [--detail <detail>]

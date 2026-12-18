@@ -3,6 +3,7 @@ machine's registered spawn command") must fall back to DEFAULT_COMMAND.
 Production catch 2026-10-08: both live rounds FAILED with
 "TypeError: 'NoneType' object is not subscriptable" because resolve_command
 subscripted the None argv after a successful claim."""
+import json
 import socket
 import sys as _sys
 import tempfile
@@ -22,6 +23,14 @@ from codeloop.operator import store as op_store
 
 
 class ExecuteOperatorRoundTests(unittest.TestCase):
+    def test_prompt_exposes_incident_history_query(self):
+        prompt = round_module.build_prompt(
+            {'id': 'execution-1', 'token': 7},
+            {'key': 'op:alert:k1',
+             'payload': json.dumps({'incident_id': 'incident-1'})}, 'rules.md')
+        self.assertIn('history --incident incident-1', prompt)
+        self.assertIn('历史动作仅供参考，本轮必须重新查证', prompt)
+
     def run_round(self, spawn_argv_result):
         """Drive one operator_round command through the live executor with a
         stubbed spawn; returns (command_row, captured_argv)."""
