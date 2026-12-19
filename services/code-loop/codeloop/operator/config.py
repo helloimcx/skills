@@ -12,6 +12,11 @@ DEFAULTS = {
     'cooldown_minutes': 30,
     'max_rounds_per_day': 12,
     'task_ttl_seconds': 7 * 86400,
+    # Durable rechecks distinguish an action receipt from actual recovery.
+    'recovery_initial_backoff_seconds': 30,
+    'recovery_max_backoff_seconds': 300,
+    'recovery_max_attempts': 5,
+    'recovery_deadline_seconds': 1800,
     # Alert rules eligible for operator rounds. needs_human_aging is
     # deliberately absent: human decisions are never agent-consumed.
     'alert_rules': ('loop_stall', 'worker_stall', 'collect_stale',
@@ -45,6 +50,17 @@ def _validate_scalars(cfg):
             or not isinstance(cfg['task_ttl_seconds'], int)
             or cfg['task_ttl_seconds'] <= 0):
         raise ValueError('operator.task_ttl_seconds must be a positive integer')
+    recovery_values = ('recovery_initial_backoff_seconds',
+                      'recovery_max_backoff_seconds',
+                      'recovery_max_attempts', 'recovery_deadline_seconds')
+    for name in recovery_values:
+        value = cfg[name]
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError('operator.%s must be a positive integer' % name)
+    if cfg['recovery_max_backoff_seconds'] < cfg['recovery_initial_backoff_seconds']:
+        raise ValueError('operator.recovery_max_backoff_seconds must be >= initial backoff')
+    if cfg['recovery_deadline_seconds'] < cfg['recovery_initial_backoff_seconds']:
+        raise ValueError('operator.recovery_deadline_seconds must be >= initial backoff')
 
 
 def _validate_lists(cfg):

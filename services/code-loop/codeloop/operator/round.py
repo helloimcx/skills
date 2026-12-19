@@ -63,6 +63,9 @@ def build_prompt(claim, item, rules_doc):
         '"actions": [{"verb": ..., "target": ..., "detail": ...}], '
         '"outcome": RESOLVED|MITIGATED_WATCHING|ESCALATED_HUMAN|FALSE_POSITIVE_NOOP, '
         '"evidence": [...]}\n'
+        'MITIGATED_WATCHING 表示动作已执行但故障尚未恢复；只可用于 '
+        'collect_refresh / command_resend / wal_checkpoint，并须在 actions 中列出 '
+        '对应已执行动作。服务会持久化并有界复查恢复条件，超限会生成未解决升级信号。\n'
         '动作必须是 act 执行过的白名单动词（no_op 除外）；危险动作一律 '
         'outcome=ESCALATED_HUMAN 并留证，绝不自行执行。\n'
         % (rules_doc, item['key'], execution, token, item_state_dir(item),

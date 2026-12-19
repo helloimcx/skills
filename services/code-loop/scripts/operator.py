@@ -40,7 +40,7 @@ else:
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-    from codeloop.operator import face, store as op_store  # noqa: E402
+    from codeloop.operator import face, recovery, config as op_config, store as op_store  # noqa: E402
 
     LOCAL_VERBS = {'no_op', 'sweep_expired'}
 
@@ -62,8 +62,10 @@ else:
             commands = [dict(r) for r in store.db.execute(
                 "SELECT id,action,number,state,claimed_by,execution,agent,model "
                 "FROM commands ORDER BY id DESC LIMIT 20")]
+            recovery_checks = recovery.checks(store, limit=100)
             print(json.dumps({'worker': _worker(), 'live_rounds': live,
-                              'ready_signals': ready, 'commands': commands},
+                              'ready_signals': ready, 'commands': commands,
+                              'recovery_checks': recovery_checks},
                              ensure_ascii=False, indent=2))
         finally:
             store.db.close()
@@ -136,7 +138,15 @@ else:
         result = json.loads(Path(args.file).read_text(encoding='utf-8'))
         store = op_store.open_store()
         try:
-            face.report(store, args.execution, args.token, result)
+            policy = op_config.DEFAULTS
+            config_path = op_store.default_home() / 'dashboard.json'
+            if config_path.is_file():
+                dashboard_cfg = json.loads(config_path.read_text(encoding='utf-8'))
+                loaded = op_config.load_operator_config(dashboard_cfg)
+                if loaded is not None:
+                    policy = loaded
+            face.report(store, args.execution, args.token, result,
+                        recovery_policy=policy)
             print(json.dumps({'ok': True, 'outcome': result.get('outcome')},
                              ensure_ascii=False))
         except ValueError as exc:

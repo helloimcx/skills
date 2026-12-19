@@ -24,6 +24,17 @@ Operator 是 code-loop 的 L1 机器运维协调 Agent：
      - 必要时调用 `github_comment_issue`（或兼容别名 `gitea_comment_issue`）追加现场诊断证据。
    - 若平台无法访问或需人工干预，执行 `escalate_human`。
 
+## 动作后的恢复复查
+
+动作回执只证明操作执行过。若异常仍需观察，报告 `MITIGATED_WATCHING` 并在 `actions`
+中逐项列出已审计的 `collect_refresh`、`command_resend` 或 `wal_checkpoint`。服务会把复查任务
+写入 Operator SQLite：采集刷新要求采集时间晚于动作且同一告警消失；命令重发要求对应命令
+进入 `SPAWNED`；WAL 检查要求 checkpoint 无 busy 且日志帧全部 checkpoint。恢复证据分别记录为
+`ANOMALY_DISAPPEARED` 或 `RECOVERED`。复查有最大次数、截止时间与指数退避；持续未恢复会留下
+`UNRESOLVED` 记录，并创建幂等的高优先级 Operator 升级信号。进程重启后会从持久化记录继续。
+默认复查上限为 5 次 / 30 分钟，初始退避 30 秒、封顶 300 秒，可用 `operator.recovery_*`
+配置项调整。`MITIGATED_WATCHING` 不能代替恢复结论。
+
 ## 动词支持状态与目标参数格式
 
 | 动词 | 类别 | 状态 | 目标参数 `--target` 规范格式 | 说明 |
