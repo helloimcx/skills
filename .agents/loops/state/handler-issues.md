@@ -1,9 +1,13 @@
 # handler 处置台账
 
-## 快照表（2026-12-06，全量 Open Issues）
+## 快照表（2026-12-20，全量 Open Issues）
 
 | # | 标题 | 状态 | 理由 |
 |---|------|------|------|
+| 79 | [code-loop][P2] 将验证门禁迁移到仓库基准固定配置 | OPEN | 等待后续 Handler 轮 |
+| 76 | [❓needs-human] outbox d2acaaeb SENDING 未决：PR #73 的 review 评论（Changes requested）未发布，execution bd8aa937 卡 RUNNING，需人工 reconcile | OPEN | 等待后续 Handler 轮 |
+| 75 | [❓needs-human] outbox b865d5ae UNKNOWN 未决：PR #54 的 edit_pr（分支推送+正文更新）未发布，execution 07e89248 卡 RUNNING，需人工 reconcile | OPEN | 等待后续 Handler 轮 |
+| 70 | [❓needs-human] [code-loop][Reviewer] review:285 连续两日报告被 INDEPENDENT_REVIEW_REQUIRED 拒发 — 真实 worker 身份与独立审查门禁死锁 | OPEN | 等待后续 Handler 轮 |
 | 63 | [❓needs-human] agentdock PR #306 被基线沙箱 public-egress 卡死 — 本机 HTTPS 到 1.1.1.1 超时（非 PR 缺陷） | OPEN | 等待后续 Handler 轮 |
 | 62 | [❓needs-human] outbox 3cb00a SENDING 未决：review:32 的 Changes requested 评论未发布，需人工 reconcile | OPEN | 等待后续 Handler 轮 |
 | 61 | [❓needs-human] agentdock 采集快照 6.4 天无法完成 → CP sync_error 常驻使 claim 全量 500，项目 loop 零执行 | OPEN | 等待后续 Handler 轮 |
@@ -15,7 +19,6 @@
 | 50 | [code-loop][P2] 区分可执行开发队列与候选想法并展示积压口径 | OPEN | 等待后续 Handler 轮 |
 | 49 | [code-loop][P1] 增加任务依赖预检与阻塞条件恢复后的有界重试 | OPEN | 等待后续 Handler 轮 |
 | 48 | [code-loop][P1] 修复 PR repair worktree 占用后的安全恢复与重复派发 | OPEN | 等待后续 Handler 轮 |
-| 47 | [code-loop][P1] 排查并修复 Handler 原生子任务完成证据识别失败 | OPEN | 等待后续 Handler 轮 |
 | 46 | [code-loop][P1] 避免冲突资源任务同时派发并区分领取竞争与失败 | OPEN | 等待后续 Handler 轮 |
 | 45 | [code-loop][P1] 增加可影子验证的事件驱动任务调度与有界重试 | OPEN | 等待后续 Handler 轮 |
 | 44 | [code-loop][P1] 实现可追溯的成效 Dashboard 和任务链路 | OPEN | 等待后续 Handler 轮 |

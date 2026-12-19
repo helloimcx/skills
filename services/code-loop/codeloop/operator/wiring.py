@@ -310,6 +310,94 @@ def _wal_checkpoint(db_path):
         conn.close()
 
 
+def make_recovery_checker(projects_root, dash_db_path, alert_config=None):
+    """Build bounded probes for the three L1 mitigation verbs."""
+    projects_root = Path(projects_root)
+    dash_db_path = Path(dash_db_path) if dash_db_path else None
+
+    def check(row):
+        from ..dash import health as dash_health
+        incident = row['incident'] if isinstance(row['incident'], dict) else json.loads(row['incident'])
+        receipt = row['receipt'] if isinstance(row['receipt'], dict) else json.loads(row['receipt'])
+        acted_at = float(row['acted_at'])
+        now = time.time()
+        if row['verb'] == 'collect_refresh':
+            if dash_db_path is None or not dash_db_path.is_file():
+                return {'state': 'PENDING', 'evidence': {'dashboard_db': 'missing'}}
+            from ..dash import store as dash_store
+            db = dash_store.connect_readonly(dash_db_path)
+            try:
+                project = db.execute(
+                    'SELECT last_ok_collect_at FROM projects WHERE org_repo=?',
+                    (incident.get('org_repo', ''),)).fetchone()
+                if project is None or project['last_ok_collect_at'] is None:
+                    return {'state': 'PENDING', 'evidence': {'fresh_collect': False}}
+                fresh = float(project['last_ok_collect_at']) > acted_at
+                if not fresh:
+                    return {'state': 'PENDING', 'evidence': {
+                        'fresh_collect': False,
+                        'last_ok_collect_at': project['last_ok_collect_at']}}
+                active = dash_health.alerts(db, now=now, config=alert_config)
+                rule = incident.get('kind')
+                key = incident.get('key')
+                org_repo = incident.get('org_repo', '')
+                matching = [a for a in active if a.get('rule') == rule
+                            and a.get('org_repo', '') == org_repo
+                            and (not key or a.get('key') == key)]
+                return {'state': 'PENDING' if matching else 'ANOMALY_DISAPPEARED',
+                        'evidence': {'fresh_collect': True,
+                                     'last_ok_collect_at': project['last_ok_collect_at'],
+                                     'matching_alerts': len(matching)}}
+            finally:
+                db.close()
+        if row['verb'] == 'command_resend':
+            action, number, key = (row.get('target', '').split(':') + ['', ''])[:3]
+            if (action not in ('review_round', 'repair_round') or not number
+                    or not _PROJECT_KEY_RE.fullmatch(key)):
+                return {'state': 'PENDING', 'evidence': {'target': 'invalid'}}
+            command_id = receipt.get('command')
+            if isinstance(command_id, bool) or not isinstance(command_id, int):
+                return {'state': 'PENDING', 'evidence': {'command_id': command_id}}
+            db_path = projects_root / key / 'state' / 'control-plane.sqlite'
+            if not db_path.is_file():
+                return {'state': 'PENDING', 'evidence': {'command_db': 'missing'}}
+            import sqlite3
+            db = sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)
+            db.row_factory = sqlite3.Row
+            try:
+                command = db.execute('SELECT state,execution,fail_reason FROM commands '
+                                     'WHERE id=?', (command_id,)).fetchone()
+                if command is None:
+                    return {'state': 'PENDING', 'evidence': {'command': 'missing'}}
+                state = command['state']
+                return {'state': 'RECOVERED' if state == 'SPAWNED' else 'PENDING',
+                        'evidence': {'command_id': command_id, 'state': state,
+                                     'execution': command['execution'],
+                                     'fail_reason': command['fail_reason']}}
+            finally:
+                db.close()
+        if row['verb'] == 'wal_checkpoint':
+            path = Path(row.get('target') or dash_db_path or '')
+            if not str(path) or not path.is_file():
+                return {'state': 'PENDING', 'evidence': {'database': 'missing'}}
+            import sqlite3
+            # PASSIVE may advance a checkpoint, but never blocks writers or
+            # truncates a live WAL; it is the bounded health probe for the
+            # earlier TRUNCATE action.
+            db = sqlite3.connect(str(path), timeout=5.0)
+            try:
+                busy, log, checkpointed = db.execute(
+                    'PRAGMA wal_checkpoint(PASSIVE)').fetchone()
+                recovered = busy == 0 and log == checkpointed
+                return {'state': 'RECOVERED' if recovered else 'PENDING',
+                        'evidence': {'busy': busy, 'log': log,
+                                     'checkpointed': checkpointed}}
+            finally:
+                db.close()
+        return {'state': 'PENDING', 'evidence': {'verb': 'unsupported'}}
+    return check
+
+
 def make_executor(projects_root, dispatcher, refresh_fn, dash_db=None):
     """Serve-side executors for the wired L1 verbs. collect_refresh reuses the
     same refresh closure the dashboard's 采集 button uses; command_resend
@@ -424,7 +512,7 @@ def make_options(op_cfg, dispatcher):
 
 
 def start_consumer(op_store_conn, op_cfg, dispatcher, watchdog_log, dash_db=None,
-                   home=None, floor=300.0):
+                   home=None, floor=300.0, recovery_checker=None):
     """The operator consumer: event-driven drain, plus the ledger floor —
     a periodic offer of the operator store's own pending commands and a
     watchdog-cursor ingest. No state is re-derived anywhere."""
@@ -490,6 +578,13 @@ def start_consumer(op_store_conn, op_cfg, dispatcher, watchdog_log, dash_db=None
             except Exception as exc:
                 print('codeloop: operator watchdog ingest failed: %s' % exc,
                       flush=True)
+            if recovery_checker is not None:
+                try:
+                    from . import recovery
+                    recovery.run_due(op_store_conn, recovery_checker)
+                except Exception as exc:
+                    print('codeloop: operator recovery check failed: %s' % exc,
+                          flush=True)
             try:
                 # The blocking read removes the event from Queue. Process it
                 # here instead of discarding it and leaving nothing for the

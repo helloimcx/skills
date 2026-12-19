@@ -16,6 +16,7 @@ they are WAIT_HUMAN territory by construction.
 import json
 
 from . import store as op_store
+from . import recovery
 
 OUTCOMES = ('RESOLVED', 'MITIGATED_WATCHING', 'ESCALATED_HUMAN',
             'FALSE_POSITIVE_NOOP')
@@ -165,16 +166,27 @@ def validate_report(store, execution, result):
     if result.get('outcome') == 'ESCALATED_HUMAN' and not actions:
         raise ValueError('OPERATOR_REPORT_INVALID: escalation must carry its '
                          'evidence actions')
+    if result.get('outcome') == 'MITIGATED_WATCHING':
+        if not actions:
+            raise ValueError('RECOVERY_ACTION_REQUIRED: MITIGATED_WATCHING needs '
+                             'at least one verified mitigation action')
+        for action in actions:
+            verb = action.get('verb') if isinstance(action, dict) else None
+            if verb not in recovery.RECOVERABLE_VERBS:
+                raise ValueError('RECOVERY_ACTION_UNSUPPORTED: %r' % verb)
 
 
-def report(store, execution, token, result):
+def report(store, execution, token, result, now=None, recovery_policy=None):
     """Validate then finalize: result on the execution, D1 derivation (no
     outbox obligations for operator rounds → SUCCEEDED), lease release."""
     row = store.guard(execution, token)
     validate_report(store, execution, result)
+    plans = recovery.plan_report(store, execution, result,
+                                policy=recovery_policy, now=now)
     with store.transaction():
         store.db.execute('UPDATE executions SET result=? WHERE id=?',
                          (json.dumps(result, ensure_ascii=False), execution))
+        recovery.persist_plans(store, plans)
         resources = store.finalize_locked(execution)
     if resources:
         store._release_locks(resources, execution, row['token'])

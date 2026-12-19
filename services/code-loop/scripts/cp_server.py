@@ -299,7 +299,9 @@ def _ui_listener(settings, coordinator):
                       dash_db=db_path))
         coordinator.event_sink, _feed = operator_wiring.start_consumer(
             op_conn, op_cfg, coordinator.dispatcher,
-            data_home() / 'logs' / 'watchdog.jsonl', dash_db=db)
+            data_home() / 'logs' / 'watchdog.jsonl', dash_db=db,
+            recovery_checker=operator_wiring.make_recovery_checker(
+                root, db_path, alert_config=alerts))
         on_operator_trigger = operator_wiring.make_manual_trigger(
             op_conn, op_cfg, coordinator.dispatcher)
         on_operator_options = operator_wiring.make_options(op_cfg, coordinator.dispatcher)
@@ -378,7 +380,10 @@ def _headless_collection_handler(settings, coordinator):
                                                   config=_dash_alert_config()), dash_db=db_path))
             coordinator.event_sink, _feed = operator_wiring.start_consumer(
                 op_conn, op_cfg, coordinator.dispatcher,
-                data_home() / 'logs' / 'watchdog.jsonl', dash_db=db)
+                data_home() / 'logs' / 'watchdog.jsonl', dash_db=db,
+                recovery_checker=operator_wiring.make_recovery_checker(
+                    settings['projects_root'], db_path,
+                    alert_config=_dash_alert_config()))
     except Exception as exc:
         print('dashboard operator subscription unavailable: %s' % exc, file=sys.stderr, flush=True)
     handler = dash_serve.create(db, on_collect=dash_serve.make_refresh(

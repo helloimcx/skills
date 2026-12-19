@@ -34,7 +34,11 @@ def open_store(home=None, check_same_thread=False):
     instance, review BLOCKER-2) — sqlite3 serializes access itself, so the
     connection is opened thread-shared. Project-level stores keep their
     single-thread default."""
-    return Store(state_dir(home), check_same_thread=check_same_thread)
+    store = Store(state_dir(home), check_same_thread=check_same_thread)
+    # Operator-specific durable follow-up ledger; safe for existing stores.
+    from . import recovery
+    recovery.install_schema(store)
+    return store
 
 
 def log_path(home=None):
