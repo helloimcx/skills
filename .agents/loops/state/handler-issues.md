@@ -1,9 +1,12 @@
 # handler 处置台账
 
-## 快照表（2026-12-14，全量 Open Issues）
+## 快照表（2026-12-20，全量 Open Issues）
 
 | # | 标题 | 状态 | 理由 |
 |---|------|------|------|
+| 79 | [code-loop][P2] 将验证门禁迁移到仓库基准固定配置 | OPEN | 等待后续 Handler 轮 |
+| 76 | [❓needs-human] outbox d2acaaeb SENDING 未决：PR #73 的 review 评论（Changes requested）未发布，execution bd8aa937 卡 RUNNING，需人工 reconcile | OPEN | 等待后续 Handler 轮 |
+| 75 | [❓needs-human] outbox b865d5ae UNKNOWN 未决：PR #54 的 edit_pr（分支推送+正文更新）未发布，execution 07e89248 卡 RUNNING，需人工 reconcile | OPEN | 等待后续 Handler 轮 |
 | 70 | [❓needs-human] [code-loop][Reviewer] review:285 连续两日报告被 INDEPENDENT_REVIEW_REQUIRED 拒发 — 真实 worker 身份与独立审查门禁死锁 | OPEN | 等待后续 Handler 轮 |
 | 63 | [❓needs-human] agentdock PR #306 被基线沙箱 public-egress 卡死 — 本机 HTTPS 到 1.1.1.1 超时（非 PR 缺陷） | OPEN | 等待后续 Handler 轮 |
 | 62 | [❓needs-human] outbox 3cb00a SENDING 未决：review:32 的 Changes requested 评论未发布，需人工 reconcile | OPEN | 等待后续 Handler 轮 |
@@ -48,3 +51,4 @@
 - 2026-12-06 / 处理 repair:53（PR #53，关联 Issue #47）：修正 OpenCode 按调用 ID 保留失败终态，并将 child session ID 限定为 output/metadata 字段；补充回归测试。
 - 2026-12-07 / 处理 repair:11（PR #11）：合并最新 origin/main 并协调 Dashboard 内外层采集锁；保留 timeout、result-file 与 serving precompute，定向回归 RED/GREEN。
 - 2026-12-08 / 处理 repair:69（PR #69）：结构化等待必须先发布关联 Issue 评论，收到发布回执后才挂起任务并释放租约；补充目标与交付顺序回归测试。
+- 2026-12-20 / 处理 repair:11（PR #11）：headless collection 改用受监督子进程，并确保 `CODE_LOOP_HOME` 重定向配置传给子进程；针对性回归 RED/GREEN。

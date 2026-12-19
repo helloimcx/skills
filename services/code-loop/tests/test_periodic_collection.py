@@ -15,7 +15,7 @@ spec = importlib.util.spec_from_file_location('periodic_cp_server', SERVICE / 's
 server = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(server)
 
-from codeloop.dash import collect, serve, store
+from codeloop.dash import collect, refresh as dash_refresh, serve, store
 
 
 class PeriodicCollectionTests(unittest.TestCase):
@@ -110,12 +110,17 @@ class PeriodicCollectionTests(unittest.TestCase):
             calls = []
             with mock.patch.dict(os.environ, {'CODE_LOOP_HOME': tmp}), \
                  mock.patch.object(server, '_dash_config', return_value=None), \
-                 mock.patch.object(serve, 'make_refresh', return_value=lambda only: calls.append(only)):
+                 mock.patch.object(dash_refresh, 'make_process_refresh',
+                                   return_value=lambda only: calls.append(only)) as process_refresh:
                 handler, db, op = server._headless_collection_handler({'projects_root': tmp}, mock.Mock())
                 try:
                     handler.submit_collection(None)
                     self.assertTrue(handler.wait_for_collection(2))
                     self.assertEqual([None], calls)
+                    self.assertEqual(str(db_path), process_refresh.call_args.args[0])
+                    self.assertEqual(tmp, process_refresh.call_args.kwargs['root'])
+                    self.assertEqual(Path(tmp) / 'dashboard.json',
+                                     process_refresh.call_args.kwargs['config_path'])
                     self.assertIsNone(op)
                     self.assertTrue(db_path.exists())
                 finally:

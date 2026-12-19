@@ -25,7 +25,6 @@ from codeloop.cp.protocol import PROTOCOL_VERSION
 from codeloop.cp.runtime import data_home
 from codeloop.cp.server import spawn_options
 from codeloop.operator import config as operator_config
-from codeloop.operator import ingest as operator_ingest
 from codeloop.operator import store as operator_store
 from codeloop.operator import wiring as operator_wiring
 from codeloop.operator import face
@@ -233,7 +232,7 @@ def _ui_listener(settings, coordinator):
     the trigger lands on the command ledger and is pushed by this process's
     dispatcher. Returns (httpd, db) or (None, None) when the UI is disabled
     (``ui_port: null`` in server.json)."""
-    from codeloop.dash import collect, serve as dash_serve, store as dash_store
+    from codeloop.dash import serve as dash_serve, store as dash_store
     from codeloop.dash.refresh import make_process_refresh
     ui_port = settings.get('ui_port', DEFAULT_UI_PORT)
     if ui_port is None:
@@ -264,7 +263,7 @@ def _ui_listener(settings, coordinator):
     root = settings['projects_root']
     alerts = _dash_alert_config()
     dashboard_config = _dash_config() or {}
-    config_path = Path.home() / '.code-loop' / 'dashboard.json'
+    config_path = data_home() / 'dashboard.json'
     refresh = make_process_refresh(
         db_path, root=root, config_path=config_path,
         timeout=dashboard_config.get('collect_timeout_seconds', 300))
@@ -345,32 +344,32 @@ def _server_local_service(project_key, settings):
 
 def _headless_collection_handler(settings, coordinator):
     """Keep collection and alert evaluation alive when the UI cannot bind."""
-    from codeloop.dash import collect, serve as dash_serve, store as dash_store
+    from codeloop.dash import serve as dash_serve, store as dash_store
+    from codeloop.dash.refresh import make_process_refresh
     db_path = str(data_home() / 'dashboard.sqlite')
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     db = dash_store.connect(db_path)
+    refresh = make_process_refresh(
+        db_path, root=settings['projects_root'],
+        config_path=data_home() / 'dashboard.json')
     op_store = None
-    on_alerts = None
     try:
         op_cfg = operator_config.load_operator_config(_dash_config())
         if op_cfg and op_cfg.get('enabled'):
             op_store = operator_store.open_store()
-            on_alerts = lambda fresh: operator_ingest.ingest_alerts(op_store, op_cfg, fresh)
             op_conn = operator_store.open_store()
             face.wire({'collect_refresh', 'command_resend', 'wal_checkpoint',
                        'github_create_issue', 'github_comment_issue',
                        'gitea_create_issue', 'gitea_comment_issue', 'escalate_human'},
                       operator_wiring.make_executor(
                           settings['projects_root'], coordinator.dispatcher,
-                          dash_serve.make_refresh(db_path, root=settings['projects_root'],
-                                                  config=_dash_alert_config()), dash_db=db_path))
+                          refresh, dash_db=db_path))
             coordinator.event_sink, _feed = operator_wiring.start_consumer(
                 op_conn, op_cfg, coordinator.dispatcher,
                 data_home() / 'logs' / 'watchdog.jsonl', dash_db=db)
     except Exception as exc:
         print('dashboard operator subscription unavailable: %s' % exc, file=sys.stderr, flush=True)
-    handler = dash_serve.create(db, on_collect=dash_serve.make_refresh(
-        db_path, root=settings['projects_root'], config=_dash_alert_config(), on_alerts=on_alerts))
+    handler = dash_serve.create(db, on_collect=refresh)
     return handler, db, op_store
 
 
