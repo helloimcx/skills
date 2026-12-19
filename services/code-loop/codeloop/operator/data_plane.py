@@ -35,12 +35,14 @@ def serve_act(handler):
         return
     store = op_store.open_store()
     try:
-        receipt = op_face.act(store, execution, token, verb,
-                              target=str(body.get('target') or ''),
-                              detail=str(body.get('detail') or ''))
+        action = op_face.act(store, execution, token, verb,
+                             target=str(body.get('target') or ''),
+                             detail=str(body.get('detail') or ''))
     except ValueError as exc:
         handler._send(200, envelope_fail(type(exc).__name__, str(exc)))
         return
     finally:
         store.db.close()
-    handler._send(200, envelope_ok({'verb': verb, 'receipt': receipt}))
+    handler._send(200, envelope_ok({'verb': verb,
+                                    'receipt': action['receipt'],
+                                    'action': action}))

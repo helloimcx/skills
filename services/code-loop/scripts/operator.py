@@ -95,7 +95,7 @@ else:
             {'verb': verb, 'execution': assignment.get('execution'),
              'token': assignment.get('token'), 'target': assignment.get('target', ''),
              'detail': assignment.get('detail', '')})
-        return result.get('receipt', result)
+        return result.get('action', result)
 
 
     def _act_local(store, args):
@@ -106,7 +106,8 @@ else:
         except ValueError as exc:
             print(json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False))
             return 1
-        print(json.dumps({'ok': True, 'verb': args.verb, 'receipt': receipt},
+        print(json.dumps({'ok': True, 'verb': args.verb,
+                          'receipt': receipt['receipt'], 'action': receipt},
                          ensure_ascii=False, indent=2))
         return 0
 
@@ -122,12 +123,13 @@ else:
                 store.db.close()
         fn = data_plane or _data_plane_act
         try:
-            receipt = fn(args.verb, {'execution': args.execution, 'token': args.token,
-                                     'target': args.target or '', 'detail': args.detail or ''})
+            action = fn(args.verb, {'execution': args.execution, 'token': args.token,
+                                    'target': args.target or '', 'detail': args.detail or ''})
         except ValueError as exc:
             print(json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False))
             return 1
-        print(json.dumps({'ok': True, 'verb': args.verb, 'receipt': receipt},
+        print(json.dumps({'ok': True, 'verb': args.verb,
+                          'receipt': action['receipt'], 'action': action},
                          ensure_ascii=False, indent=2))
         return 0
 

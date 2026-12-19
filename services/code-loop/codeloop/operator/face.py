@@ -14,15 +14,21 @@ project-credential face). Merge/deploy/restart/delete have no verb at all —
 they are WAIT_HUMAN territory by construction.
 """
 import json
+import math
+import time
 
 from . import store as op_store
 
-OUTCOMES = ('RESOLVED', 'MITIGATED_WATCHING', 'ESCALATED_HUMAN',
-            'FALSE_POSITIVE_NOOP')
+REPORT_SCHEMA_VERSION = 2
+MAX_EVIDENCE_AGE_SECONDS = 300
+OUTCOMES = ('HEALTHY_CONFIRMED', 'RESOLVED', 'MITIGATED_WATCHING',
+            'DIAGNOSIS_INCOMPLETE', 'ESCALATED_HUMAN', 'FALSE_POSITIVE_NOOP')
 OPERATOR_VERBS = ('no_op', 'sweep_expired', 'collect_refresh', 'command_resend',
                   'github_create_issue', 'github_comment_issue',
                   'gitea_create_issue', 'gitea_comment_issue', 'escalate_human',
                   'wal_checkpoint')
+MITIGATION_VERBS = frozenset(('sweep_expired', 'collect_refresh',
+                              'command_resend', 'wal_checkpoint'))
 WIRED = {'no_op', 'sweep_expired'}
 _EXECUTOR = None
 
@@ -96,10 +102,15 @@ def act(store, execution, token, verb, target='', detail='', now=None):
             'OPERATOR_VERB_NOT_WIRED: %s awaits its serve-side face; '
             'report ESCALATED_HUMAN instead' % verb)
     receipt = _execute(store, verb, target, detail)
-    store.event(SELF_PREFIX + 'act', {'execution': execution, 'verb': verb,
-                                      'target': target, 'detail': detail,
-                                      'worker': row['worker'], 'receipt': receipt})
-    return receipt
+    target = target or ''
+    detail = detail or ''
+    audit_id = store.event(SELF_PREFIX + 'act', {
+        'execution': execution, 'verb': verb, 'target': target,
+        'detail': detail, 'worker': row['worker'], 'receipt': receipt})
+    # The CLI returns this same object and a report must copy it verbatim.  The
+    # event row remains authoritative; this id is its stable audit reference.
+    return {'audit_id': audit_id, 'verb': verb, 'target': target,
+            'detail': detail, 'receipt': receipt}
 
 
 def _execute(store, verb, target, detail=''):
@@ -113,58 +124,201 @@ def _execute(store, verb, target, detail=''):
     raise ValueError('OPERATOR_VERB_NOT_WIRED: %s' % verb)
 
 
-def _audit_verbs(store, execution):
-    return {event['verb'] for event in _act_events(store, execution)}
-
-
 def _act_events(store, execution):
     # The event payload embeds the execution id as JSON; filter in SQL over
     # the kind index (review MINOR) instead of scanning every event row and
     # keeping a Python-side match — the ledger floor grows with operator age.
     marker = '%%"execution":"%s"%%' % execution
     rows = store.db.execute(
-        "SELECT payload FROM events WHERE kind='operator.act' "
+        "SELECT id,payload,created_at FROM events WHERE kind='operator.act' "
         "AND payload LIKE ? ORDER BY created_at", (marker,)).fetchall()
     out = []
     for row in rows:
         payload = json.loads(row['payload'])
         if payload.get('execution') == execution:
-            out.append(payload)
+            out.append({**payload, 'audit_id': row['id'],
+                        'created_at': row['created_at']})
     return out
 
 
+def _invalid(message):
+    raise ValueError('OPERATOR_REPORT_INVALID: %s' % message)
+
+
+def _finite_epoch(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError):
+        return False
+
+
+def _fresh_evidence(evidence, started_at, now):
+    observed = evidence.get('observed_at')
+    updated = evidence.get('source_updated_at')
+    if not _finite_epoch(observed) or not _finite_epoch(updated):
+        return False
+    return (updated >= started_at and observed >= updated
+            and observed <= now + 5
+            and now - updated <= MAX_EVIDENCE_AGE_SECONDS)
+
+
+def _receipt_has_failure(value):
+    if not isinstance(value, dict):
+        return False
+    for key, child in value.items():
+        if key in ('failed', 'errors', 'error') and child:
+            return True
+        if isinstance(child, dict) and _receipt_has_failure(child):
+            return True
+    return False
+
+
 def validate_report(store, execution, result):
-    """Structural gate before CAS: outcome enum, verb whitelist, audit
-    reconciliation (a declared action must have its operator.act row), and
-    signal identity (the report must be about the claimed item). Raises
-    ValueError with OPERATOR_REPORT_INVALID."""
+    """Validate evidence and reconcile every declared action with its audit.
+
+    Report v2 distinguishes a fresh healthy check from recovery, observation,
+    and insufficient data.  Action ids point to operator.act rows from this
+    execution; their targets, details, and receipts must match exactly.
+    """
     if not isinstance(result, dict):
-        raise ValueError('OPERATOR_REPORT_INVALID: report must be a mapping')
+        _invalid('report must be a mapping')
+    if result.get('schema_version') != REPORT_SCHEMA_VERSION:
+        _invalid('schema_version must be %d' % REPORT_SCHEMA_VERSION)
+    if not isinstance(result.get('diagnosis'), str) or not result['diagnosis'].strip():
+        _invalid('diagnosis must be a non-empty string')
     if result.get('outcome') not in OUTCOMES:
-        raise ValueError('OPERATOR_REPORT_INVALID: outcome must be one of %s'
-                         % ', '.join(OUTCOMES))
+        _invalid('outcome must be one of %s' % ', '.join(OUTCOMES))
     actions = result.get('actions', [])
     if not isinstance(actions, list):
-        raise ValueError('OPERATOR_REPORT_INVALID: actions must be a list')
-    audited = _audit_verbs(store, execution)
+        _invalid('actions must be a list')
+    audited = {event['audit_id']: event for event in _act_events(store, execution)}
+    declared = set()
     for action in actions:
-        verb = action.get('verb') if isinstance(action, dict) else None
-        if verb not in OPERATOR_VERBS:
-            raise ValueError('OPERATOR_REPORT_INVALID: verb %r outside whitelist' % verb)
-        if verb != 'no_op' and verb not in audited:
-            raise ValueError(
-                'OPERATOR_REPORT_INVALID: verb %r has no operator.act audit row'
-                % verb)
+        if not isinstance(action, dict):
+            _invalid('actions must contain mappings')
+        if set(action) != {'audit_id', 'verb', 'target', 'detail', 'receipt'}:
+            _invalid('action must contain audit_id, verb, target, detail, receipt')
+        audit_id = action.get('audit_id')
+        if isinstance(audit_id, bool) or not isinstance(audit_id, int):
+            _invalid('action audit_id must be an integer')
+        if audit_id in declared:
+            _invalid('duplicate action audit_id %s' % audit_id)
+        event = audited.get(audit_id)
+        if event is None:
+            _invalid('action audit_id %s has no same-round audit row' % audit_id)
+        if action.get('verb') != event.get('verb'):
+            _invalid('action verb does not match audit %s' % audit_id)
+        if action.get('target') != event.get('target'):
+            _invalid('action target does not match audit %s' % audit_id)
+        if action.get('detail') != event.get('detail'):
+            _invalid('action detail does not match audit %s' % audit_id)
+        if action.get('receipt') != event.get('receipt'):
+            _invalid('action receipt does not match audit %s' % audit_id)
+        declared.add(audit_id)
+    if declared != set(audited):
+        _invalid('actions must account for every same-round act audit')
     row = store.db.execute(
-        '''SELECT i.key FROM executions e JOIN work_items i ON i.id=e.item_id
+        '''SELECT i.key,e.created_at FROM executions e
+           JOIN work_items i ON i.id=e.item_id
            WHERE e.id=?''', (execution,)).fetchone()
     signal = result.get('signal') or ''
     if row is None or signal != row['key']:
-        raise ValueError('OPERATOR_REPORT_INVALID: signal %r is not the claimed '
-                         'item (%s)' % (signal, row['key'] if row else None))
-    if result.get('outcome') == 'ESCALATED_HUMAN' and not actions:
-        raise ValueError('OPERATOR_REPORT_INVALID: escalation must carry its '
-                         'evidence actions')
+        _invalid('signal %r is not the claimed item (%s)' %
+                 (signal, row['key'] if row else None))
+    evidence_rows = result.get('evidence')
+    if not isinstance(evidence_rows, list) or not evidence_rows:
+        _invalid('evidence must be a non-empty list')
+    for evidence in evidence_rows:
+        if not isinstance(evidence, dict):
+            _invalid('evidence must contain mappings')
+        if (not all(isinstance(evidence.get(k), str) and evidence.get(k)
+                    for k in ('kind', 'status', 'signal', 'source'))
+                or evidence.get('signal') != row['key']):
+            _invalid('evidence needs kind/status/source and the claimed signal')
+        observed_at = evidence.get('observed_at')
+        source_updated_at = evidence.get('source_updated_at')
+        if not _finite_epoch(observed_at):
+            _invalid('evidence observed_at must be Unix seconds')
+        if (source_updated_at is None and evidence.get('kind') != 'insufficient'):
+            _invalid('source_updated_at may be missing only for insufficient evidence')
+        if source_updated_at is not None and not _finite_epoch(source_updated_at):
+            _invalid('evidence source_updated_at must be Unix seconds or null')
+        if 'action_audit_id' in evidence:
+            audit_id = evidence['action_audit_id']
+            if (isinstance(audit_id, bool) or not isinstance(audit_id, int)
+                    or audit_id not in audited):
+                _invalid('evidence action_audit_id has no same-round audit row')
+    outcome = result['outcome']
+    now = time.time()
+    if outcome == 'DIAGNOSIS_INCOMPLETE':
+        if not any(e.get('kind') == 'insufficient'
+                   and e.get('status') == 'INSUFFICIENT'
+                   for e in evidence_rows):
+            _invalid('DIAGNOSIS_INCOMPLETE requires insufficient evidence')
+    elif outcome == 'ESCALATED_HUMAN':
+        if not actions:
+            _invalid('escalation must carry its evidence actions')
+    else:
+        expected = {
+            'HEALTHY_CONFIRMED': ('health_check', 'HEALTHY'),
+            'RESOLVED': ('recovery', 'RECOVERED'),
+            'MITIGATED_WATCHING': ('observation', 'WATCHING'),
+            'FALSE_POSITIVE_NOOP': ('false_positive', 'ABSENT'),
+        }[outcome]
+        evidence = next((e for e in evidence_rows
+                         if (e.get('kind'), e.get('status')) == expected), None)
+        if evidence is None:
+            _invalid('%s requires %s/%s evidence' % (outcome, *expected))
+        if not _fresh_evidence(evidence, row['created_at'], now):
+            _invalid('health, recovery, observation, and absence evidence must be fresh')
+        audit_id = evidence.get('action_audit_id')
+        action_event = audited.get(audit_id) if isinstance(audit_id, int) \
+            and not isinstance(audit_id, bool) else None
+        if outcome == 'HEALTHY_CONFIRMED':
+            if evidence.get('kind') != 'health_check' or evidence.get('status') != 'HEALTHY':
+                _invalid('HEALTHY_CONFIRMED requires a HEALTHY health_check')
+            if action_event is None or action_event.get('verb') != 'collect_refresh':
+                _invalid('HEALTHY_CONFIRMED requires collect_refresh evidence')
+            receipt = action_event.get('receipt')
+            summary = receipt.get('summary') if isinstance(receipt, dict) else None
+            if (not isinstance(receipt, dict) or receipt.get('ok') is not True
+                    or not isinstance(summary, dict)
+                    or _receipt_has_failure(summary)):
+                _invalid('collect_refresh receipt does not establish fresh data')
+            if evidence['observed_at'] < action_event['created_at'] \
+                    or evidence['source_updated_at'] < action_event['created_at']:
+                _invalid('health evidence predates collect_refresh')
+        elif outcome == 'RESOLVED':
+            if evidence.get('kind') != 'recovery' or evidence.get('status') != 'RECOVERED':
+                _invalid('RESOLVED requires RECOVERED recovery evidence')
+            if (action_event is None
+                    or action_event.get('verb') not in MITIGATION_VERBS):
+                _invalid('RESOLVED requires recovery evidence tied to an audited action')
+            receipt = action_event.get('receipt')
+            if not isinstance(receipt, dict) or receipt.get('ok') is not True:
+                _invalid('recovery action receipt is not successful')
+            if evidence['observed_at'] < action_event['created_at']:
+                _invalid('recovery evidence predates its action')
+        elif outcome == 'MITIGATED_WATCHING':
+            if action_event is None or action_event.get('verb') not in MITIGATION_VERBS:
+                _invalid('MITIGATED_WATCHING requires an audited mitigation action')
+            receipt = action_event.get('receipt')
+            if not isinstance(receipt, dict) or receipt.get('ok') is not True:
+                _invalid('mitigation action receipt is not successful')
+            if evidence['observed_at'] < action_event['created_at']:
+                _invalid('observation evidence predates its action')
+        elif outcome == 'FALSE_POSITIVE_NOOP':
+            if action_event is None or action_event.get('verb') != 'collect_refresh':
+                _invalid('FALSE_POSITIVE_NOOP requires collect_refresh evidence')
+            receipt = action_event.get('receipt')
+            if (not isinstance(receipt, dict) or receipt.get('ok') is not True
+                    or not isinstance(receipt.get('summary'), dict)
+                    or _receipt_has_failure(receipt.get('summary'))):
+                _invalid('collect_refresh receipt does not establish fresh data')
+            if evidence['observed_at'] < action_event['created_at']:
+                _invalid('absence evidence predates collect_refresh')
 
 
 def report(store, execution, token, result):

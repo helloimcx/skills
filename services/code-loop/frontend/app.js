@@ -749,10 +749,12 @@ document.addEventListener('click', e => {
 });
 
 // ---- Operator 干预台账（view=operator；后端 GET /api/operator，spec 2026-09-30-cp-operator-agent）
-const OP_OC_LABEL = {RESOLVED: '已解决', MITIGATED_WATCHING: '已缓解·观察中',
+const OP_OC_LABEL = {HEALTHY_CONFIRMED: '确认正常', RESOLVED: '已修复',
+  MITIGATED_WATCHING: '已缓解·观察中', DIAGNOSIS_INCOMPLETE: '证据不足',
   ESCALATED_HUMAN: '已升级人工', FALSE_POSITIVE_NOOP: '误报未动',
   RUNNING: '进行中', FAILED: '失败'};
-const OP_OC_CLS = {RESOLVED: 'ok', MITIGATED_WATCHING: 'warn',
+const OP_OC_CLS = {HEALTHY_CONFIRMED: 'ok', RESOLVED: 'ok',
+  MITIGATED_WATCHING: 'warn', DIAGNOSIS_INCOMPLETE: 'warn',
   ESCALATED_HUMAN: 'vio', FALSE_POSITIVE_NOOP: 'mut', RUNNING: 'acc', FAILED: 'err'};
 const OP_SRC_LABEL = {alert: '告警', cp_event: 'CP 事件', watchdog: 'watchdog',
   manual: '手动'};
@@ -769,9 +771,15 @@ function opOcKey(r){
   if (r.run_state === 'FAILED') return 'FAILED';
   return r.outcome || '';
 }
-function opOcChip(key){
+function opOcChip(key, row){
   if (!key) return '<span class="chip mut">待执行</span>';
-  return `<span class="chip ${OP_OC_CLS[key] || 'mut'}" title="${esc(key)}">${esc(OP_OC_LABEL[key] || key)}</span>`;
+  const legacy = row && row.evidence_state === 'LEGACY_UNVERIFIED';
+  const unsupported = row && row.evidence_state === 'UNSUPPORTED_VERSION';
+  const label = unsupported ? `报告版本 v${row.report_version} 未识别`
+    : legacy && key === 'RESOLVED'
+    ? '旧报告声明已修复（证据未校验）'
+    : (OP_OC_LABEL[key] || key) + (legacy ? ' · 历史未校验' : '');
+  return `<span class="chip ${OP_OC_CLS[key] || 'mut'}" title="${esc(key)}">${esc(label)}</span>`;
 }
 function renderOperator(){
   const src = $('#op-src').value, q = ($('#op-q').value || '').trim();
@@ -791,10 +799,13 @@ function renderOperator(){
     const hash = '#view=run&exec=' + encodeURIComponent('operator:' + r.id);
     const acts = (r.actions || []).map(a =>
       `<span class="op-act${a.verb === 'escalate_human' ? ' human' : ''}"
-         title="${esc(a.detail || '')}">${esc(a.verb)}${a.target ? ' · ' + esc(a.target) : ''}</span>`).join('');
-    // 证据结构化：ref 长串截断为摘要，完整内容进 title；kind 作前缀
-    const ev = (r.evidence || []).map(e =>
-      `<span class="small mut" title="${esc(e.ref || '')}">${esc(e.kind || '')}: ${esc(trunc(e.ref || '', 60))}</span>`).join(' ');
+         title="${esc(a.detail || '')}">${esc(a.verb)}${a.target ? ' · ' + esc(a.target) : ''}${a.audit_id ? ' · 审计 #' + esc(a.audit_id) : ''}</span>`).join('');
+    // 新报告显示证据类别、状态与来源；旧报告的 kind/ref 仍可读。
+    const ev = (r.evidence || []).map(e => {
+      const updated = Number.isFinite(e.source_updated_at)
+        ? new Date(e.source_updated_at * 1000).toLocaleString() : '更新时间未知';
+      return `<span class="small mut" title="${esc(e.ref || e.source || '')}">${esc(e.kind || '')}${e.status ? ' · ' + esc(e.status) : ''}${e.source ? ' · ' + esc(e.source) : ''}${e.source_updated_at != null ? ' · 更新 ' + esc(updated) : ' · ' + updated}${e.action_audit_id ? ' · 审计 #' + esc(e.action_audit_id) : ''}${e.ref ? ': ' + esc(trunc(e.ref, 60)) : ''}</span>`;
+    }).join(' ');
     const dur = r.started_at && r.ended_at
       ? histDur(Math.max(1, Math.round(r.ended_at - r.started_at))) : '—';
     // 诊断摘要：长文本截断为一行，完整内容收进 <details> 展开区
@@ -819,7 +830,7 @@ function renderOperator(){
         ${r.signal.note ? `<div class="vio small">手动说明：${esc(r.signal.note)}</div>` : ''}</td>
       <td>${acts || '<span class="small mut">—</span>'}
         ${ev ? '<div>' + ev + '</div>' : ''}</td>
-      <td>${opOcChip(opOcKey(r))}</td>
+      <td>${opOcChip(opOcKey(r), r)}</td>
       <td class="small">${esc(r.agent || '—')}${r.model
         ? '<br><span class="mut mono">' + esc(r.model) + '</span>' : ''}</td></tr>`;
   }).join('');
