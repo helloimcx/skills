@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -26,7 +26,7 @@ for _p in (str(_Path(__file__).resolve().parents[1]),
 import dashboard
 import cp_server
 from codeloop.cp.server import Coordinator
-from codeloop.dash import collect
+from codeloop.dash import collect, refresh as dash_refresh
 
 
 def get(base, path):
@@ -83,6 +83,29 @@ class MergedUiListenerTests(unittest.TestCase):
                                    {'project': 'a__b', 'number': 88}, csrf=False)
             self.assertEqual(403, status)
             self.assertIn('X-Requested-With', payload['error'])
+        finally:
+            if httpd is not None:
+                httpd.server_close()
+            if db is not None:
+                db.close()
+
+    def test_process_refresh_uses_dashboard_config_from_data_home(self):
+        calls = []
+        fake_httpd = Mock()
+
+        def make_process_refresh(db_path, root=None, config_path=None, **kwargs):
+            calls.append((db_path, root, config_path))
+            return lambda only=None: None
+
+        with patch.object(dash_refresh, 'make_process_refresh', side_effect=make_process_refresh), \
+             patch.object(cp_server, '_port_alive', return_value=False), \
+             patch.object(cp_server, 'ThreadingHTTPServer', return_value=fake_httpd):
+            httpd, db = cp_server._ui_listener(self.settings, self.coordinator)
+        try:
+            self.assertEqual(1, len(calls))
+            self.assertEqual(str(self.root / 'dashboard.sqlite'), calls[0][0])
+            self.assertEqual(str(self.root / 'projects'), calls[0][1])
+            self.assertEqual(self.root / 'dashboard.json', calls[0][2])
         finally:
             if httpd is not None:
                 httpd.server_close()
