@@ -51,3 +51,32 @@ python scripts/operator.py act --execution <E> --token <T> --verb <verb> [--targ
 # 3. 提交本轮总结报告
 python scripts/operator.py report --execution <E> --token <T> --file report.json
 ```
+
+### 轮次报告与证据（schema v2）
+
+`operator.py act` 在本地动词和服务端动词上都返回同一结构的 `action`：
+`audit_id`、`verb`、`target`、`detail` 和实际 `receipt`。报告中的 `actions`
+必须原样列出这些对象，覆盖本轮全部动作；控制面按 `audit_id` 核验同一轮审计，
+并逐字段核对目标、细节和回执。缺少审计、重复引用或改写回执均拒绝。
+
+新报告须包含 `schema_version: 2`。`evidence` 是非空列表，每项包含 `kind`、
+`status`、本轮信号完整 `signal`、证据 `source`、`observed_at`（Unix 秒）和
+`source_updated_at`（Unix 秒；仅缺失数据时可为 `null`）；动作相关证据还须包含
+`action_audit_id`。
+普通结论要求来源时间晚于本轮开始、没有未来时间，且最近五分钟内。
+
+结果语义：
+
+- `HEALTHY_CONFIRMED`：成功的本轮 `collect_refresh` 后，`health_check` 的
+  `status: HEALTHY` 证据确认原始信号当前已消失或健康。`no_op` 不代表已查证。
+- `RESOLVED`：表示异常已实际修复；要求 `recovery` / `RECOVERED` 证据指向
+  原信号、关联成功的非 `no_op` 动作，且观测晚于动作。
+- `MITIGATED_WATCHING`：缓解动作完成并有新鲜 `observation` / `WATCHING` 证据。
+- `FALSE_POSITIVE_NOOP`：新鲜 `false_positive` / `ABSENT` 证据确认原始告警不存在。
+- `DIAGNOSIS_INCOMPLETE`：数据缺失或过期时的明确结果，须说明
+  `insufficient` / `INSUFFICIENT` 证据；它不能投影为健康或修复成功。
+- `ESCALATED_HUMAN`：危险或需要人工处理的情况，须附本轮动作证据。
+
+结果保存在原有 executions.result JSON 中并由 Dashboard 镜像原样投影，
+schema_version 可区分新校验报告与历史报告。无版本的历史报告仍可读取，
+Dashboard 将其标为历史结果，不把它们当作已通过 v2 证据校验。

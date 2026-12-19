@@ -55,7 +55,51 @@ class OperatorLedgerEndpointTests(unittest.TestCase):
             self.assertEqual(row['signal']['message'], 'stall')
             self.assertEqual(row['run_state'], 'RUNNING')
             self.assertIsNone(row['outcome'])
+            self.assertEqual(row['report_version'], 1)
+            self.assertEqual(row['evidence_state'], 'LEGACY_UNVERIFIED')
         finally:
+            db.close()
+
+    def test_ledger_projects_v2_outcome_and_keeps_legacy_history_readable(self):
+        from codeloop.dash import collect
+        home = tempfile.mkdtemp(prefix='op-api-v2-')
+        db = schema.connect(Path(home) / 'dash.sqlite')
+        store = op_store.open_store(home)
+        try:
+            old, _ = op_store.put_signal(
+                store, source='alert', kind='loop_stall', key='old',
+                payload={'message': 'legacy'}, org_repo='m')
+            new, _ = op_store.put_signal(
+                store, source='alert', kind='loop_stall', key='new',
+                payload={'message': 'current'}, org_repo='m')
+            for eid, item, token, result in (
+                    ('old-run', old, 1, {'outcome': 'RESOLVED',
+                                         'evidence': [{'kind': 'recovery', 'ref': 'old'}]}),
+                    ('new-run', new, 2, {'schema_version': 2,
+                                         'outcome': 'HEALTHY_CONFIRMED',
+                                         'evidence': [{'kind': 'health_check',
+                                                       'status': 'HEALTHY',
+                                                       'signal': 'op:alert:new',
+                                                       'source': 'operator.status',
+                                                       'observed_at': 10,
+                                                       'source_updated_at': 9}]})):
+                store.db.execute('''INSERT INTO executions (id,item_id,worker,token,
+                    expires_at,state,result,item_version,created_at)
+                    VALUES (?,?,'H/operator',?,?,'SUCCEEDED',?,'v',?)''',
+                    (eid, item['id'], token, time.time() + 60,
+                     json.dumps(result), time.time()))
+            collect.collect_operator(db, home=home)
+            rows = {r['signal']['key']: r for r in
+                    serve.operator_ledger(db)['rows']}
+            self.assertEqual(rows['new']['outcome'], 'HEALTHY_CONFIRMED')
+            self.assertEqual(rows['new']['report_version'], 2)
+            self.assertEqual(rows['new']['evidence_state'], 'VERIFIED')
+            self.assertEqual(rows['new']['evidence'][0]['status'], 'HEALTHY')
+            self.assertEqual(rows['old']['outcome'], 'RESOLVED')
+            self.assertEqual(rows['old']['report_version'], 1)
+            self.assertEqual(rows['old']['evidence_state'], 'LEGACY_UNVERIFIED')
+        finally:
+            store.db.close()
             db.close()
 
     def test_ledger_bounded_by_limit(self):
@@ -680,7 +724,9 @@ class OperatorActCliTests(unittest.TestCase):
             finally:
                 op_store.open_store = original
             self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(buf.getvalue())['ok'], True)
+            output = json.loads(buf.getvalue())
+            self.assertEqual(output['ok'], True)
+            self.assertGreater(output['action']['audit_id'], 0)
             # cmd_act closed the in-process store; re-open on the same home to
             # assert the audited verb landed in the round's events.
             peek = op_store.open_store(home)
@@ -699,7 +745,8 @@ class OperatorActCliTests(unittest.TestCase):
 
         def fake_plane(verb, assignment=None, config=None):
             seen.update(verb=verb, assignment=assignment)
-            return {'ok': True, 'verb': verb, 'receipt': {'ok': True}}
+            return {'audit_id': 1, 'verb': verb, 'target': 't', 'detail': '',
+                    'receipt': {'ok': True}}
 
         namespace = type('A', (), {'verb': 'collect_refresh', 'execution': 'e1',
                                    'token': 7, 'target': 't', 'detail': ''})()
@@ -709,7 +756,9 @@ class OperatorActCliTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(seen['verb'], 'collect_refresh')
         self.assertEqual(seen['assignment']['token'], 7)
-        self.assertEqual(json.loads(buf.getvalue())['ok'], True)
+        output = json.loads(buf.getvalue())
+        self.assertEqual(output['ok'], True)
+        self.assertEqual(output['action']['audit_id'], 1)
 
 
 class OperatorContractDocTests(unittest.TestCase):
@@ -777,11 +826,12 @@ class GiteaVerbWiringTests(unittest.TestCase):
                                               payload={}, org_repo='m')
                 claim = face.claim(store, worker='H/operator', ttl=1_800,
                                    item_id=item['id'])
-                receipt = face.act(store, claim['id'], claim['token'],
-                                   'gitea_create_issue',
-                                   target='mocx__skills:[BUG] x',
-                                   detail='body')
-                self.assertTrue(receipt['ok'])
+                action = face.act(store, claim['id'], claim['token'],
+                                  'gitea_create_issue',
+                                  target='mocx__skills:[BUG] x',
+                                  detail='body')
+                self.assertTrue(action['receipt']['ok'])
+                self.assertEqual(action['target'], 'mocx__skills:[BUG] x')
                 self.assertEqual(seen['verb'], 'gitea_create_issue')
                 self.assertEqual(seen['target'], 'mocx__skills:[BUG] x')
                 events = face._act_events(store, claim['id'])
@@ -813,11 +863,12 @@ class GiteaVerbWiringTests(unittest.TestCase):
                                               payload={}, org_repo='m')
                 claim = face.claim(store, worker='H/operator', ttl=1_800,
                                    item_id=item['id'])
-                receipt = face.act(store, claim['id'], claim['token'],
-                                   'github_create_issue',
-                                   target='mocx__skills:[BUG] x',
-                                   detail='body')
-                self.assertTrue(receipt['ok'])
+                action = face.act(store, claim['id'], claim['token'],
+                                  'github_create_issue',
+                                  target='mocx__skills:[BUG] x',
+                                  detail='body')
+                self.assertTrue(action['receipt']['ok'])
+                self.assertEqual(action['target'], 'mocx__skills:[BUG] x')
                 self.assertEqual(seen['verb'], 'github_create_issue')
                 self.assertEqual(seen['target'], 'mocx__skills:[BUG] x')
                 events = face._act_events(store, claim['id'])

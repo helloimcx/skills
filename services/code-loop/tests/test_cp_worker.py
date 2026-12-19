@@ -742,6 +742,8 @@ class WorkerTests(unittest.TestCase):
                     {'verb': 'collect_refresh', 'execution': claim['id'],
                      'token': claim['token'], 'target': '', 'detail': ''})
                 self.assertTrue(receipt['receipt']['ok'])
+                self.assertTrue(receipt['action']['receipt']['ok'])
+                self.assertGreater(receipt['action']['audit_id'], 0)
                 # wrong token is refused (fencing), not executed
                 with self.assertRaisesRegex(ValueError,
                                             'missing, fenced, or terminal'):

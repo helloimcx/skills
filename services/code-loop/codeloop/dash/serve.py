@@ -273,9 +273,18 @@ def operator_ledger(db, query=None):
         run = out['rounds'][-1] if out['rounds'] else None
         if run is not None:
             result = _json.loads(run['result']) if run['result'] else {}
+            report_version = result.get('schema_version', 1)
+            if (isinstance(report_version, bool)
+                    or not isinstance(report_version, int) or report_version < 1):
+                report_version = 1
             out.update({'agent': run.get('agent'), 'model': run.get('model'),
                         'started_at': run['started_at'], 'ended_at': run.get('ended_at'),
                         'run_state': run['state'],
+                        'report_version': report_version,
+                        'evidence_state': ('VERIFIED' if report_version == 2
+                                           else 'LEGACY_UNVERIFIED'
+                                           if report_version < 2
+                                           else 'UNSUPPORTED_VERSION'),
                         'outcome': result.get('outcome'),
                         'diagnosis': result.get('diagnosis'),
                         'actions': result.get('actions', []),
@@ -283,6 +292,7 @@ def operator_ledger(db, query=None):
         else:
             out.update({'agent': None, 'model': None, 'started_at': None,
                         'ended_at': None, 'run_state': None, 'outcome': None,
+                        'report_version': None, 'evidence_state': None,
                         'diagnosis': None, 'actions': [], 'evidence': []})
         rows.append(out)
     return {'ok': True, 'total': total, 'rows': rows}

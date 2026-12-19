@@ -58,8 +58,15 @@ class FailRoundRecyclesParentTest(unittest.TestCase):
         """BLOCKER-1 preserved: a watcher racing a self-reported SUCCEEDED
         round must not recycle the item — the report already finalised it."""
         face.report(self.store, self.claim['id'], self.claim['token'],
-                    {'signal': 'op:alert:k1', 'diagnosis': 'd', 'actions': [],
-                     'outcome': 'RESOLVED', 'evidence': []})
+                    {'schema_version': 2, 'signal': 'op:alert:k1',
+                     'diagnosis': 'current health evidence unavailable',
+                     'actions': [], 'outcome': 'DIAGNOSIS_INCOMPLETE',
+                     'evidence': [{'kind': 'insufficient',
+                                   'status': 'INSUFFICIENT',
+                                   'signal': 'op:alert:k1',
+                                   'source': 'operator.status',
+                                   'observed_at': 1_000.0,
+                                   'source_updated_at': None}]})
         item = self.store.db.execute('SELECT * FROM work_items WHERE key=?',
                                      ('op:alert:k1',)).fetchone()
         self.assertEqual(item['state'], 'SUCCEEDED')

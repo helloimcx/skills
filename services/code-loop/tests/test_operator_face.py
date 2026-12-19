@@ -3,6 +3,7 @@ the round wiring: ingest→command enqueue, dispatch_operator (serve host only).
 import json
 import sys as _sys
 import tempfile
+import time
 import unittest
 from pathlib import Path as _Path
 
@@ -47,17 +48,19 @@ class FaceRoundBase(unittest.TestCase):
 
 class ActTests(FaceRoundBase):
     def test_wired_verbs_execute_and_audit(self):
-        receipt = face.act(self.store, self.claim['id'], self.claim['token'],
-                           'no_op')
-        self.assertTrue(receipt['ok'])
+        action = face.act(self.store, self.claim['id'], self.claim['token'],
+                          'no_op')
+        self.assertTrue(action['receipt']['ok'])
+        self.assertGreater(action['audit_id'], 0)
+        self.assertEqual(action['verb'], 'no_op')
         events = face._act_events(self.store, self.claim['id'])
         self.assertEqual([e['verb'] for e in events], ['no_op'])
 
     def test_sweep_expired_counts(self):
-        receipt = face.act(self.store, self.claim['id'], self.claim['token'],
-                           'sweep_expired')
-        self.assertTrue(receipt['ok'])
-        self.assertIn('swept', receipt)
+        action = face.act(self.store, self.claim['id'], self.claim['token'],
+                          'sweep_expired')
+        self.assertTrue(action['receipt']['ok'])
+        self.assertIn('swept', action['receipt'])
 
     def test_unknown_and_unwired_verbs_refused(self):
         with self.assertRaises(ValueError) as bad:
@@ -74,17 +77,27 @@ class ActTests(FaceRoundBase):
 
 
 class ReportTests(FaceRoundBase):
+    def evidence(self, kind='insufficient', status='INSUFFICIENT', **over):
+        row = self.store.db.execute('SELECT created_at FROM executions WHERE id=?',
+                                    (self.claim['id'],)).fetchone()
+        return dict({'kind': kind, 'status': status, 'signal': 'op:alert:k1',
+                     'source': 'operator.status', 'observed_at': time.time(),
+                     'source_updated_at': row['created_at']}, **over)
+
     def report(self, **over):
-        result = dict({'signal': 'op:alert:k1', 'diagnosis': 'd', 'actions': [],
-                       'outcome': 'RESOLVED', 'evidence': []}, **over)
+        result = dict({'schema_version': 2, 'signal': 'op:alert:k1',
+                       'diagnosis': 'd', 'actions': [],
+                       'outcome': 'DIAGNOSIS_INCOMPLETE',
+                       'evidence': [self.evidence()]}, **over)
         face.report(self.store, self.claim['id'], self.claim['token'], result)
 
-    def test_valid_report_finalizes(self):
-        self.report()
+    def test_valid_incomplete_report_finalizes(self):
+        self.report(evidence=[self.evidence(source_updated_at=None)])
         row = self.store.db.execute('SELECT * FROM executions WHERE id=?',
                                     (self.claim['id'],)).fetchone()
         self.assertEqual(row['state'], 'SUCCEEDED')
-        self.assertEqual(json.loads(row['result'])['outcome'], 'RESOLVED')
+        self.assertEqual(json.loads(row['result'])['outcome'],
+                         'DIAGNOSIS_INCOMPLETE')
 
     def test_bad_outcome_rejected(self):
         with self.assertRaises(ValueError) as caught:
@@ -94,11 +107,89 @@ class ReportTests(FaceRoundBase):
     def test_unaudited_action_rejected(self):
         with self.assertRaises(ValueError) as caught:
             self.report(actions=[{'verb': 'sweep_expired', 'target': 'x'}])
-        self.assertIn('no operator.act audit', str(caught.exception))
+        self.assertIn('audit', str(caught.exception))
         # after a real act the same action passes
-        face.act(self.store, self.claim['id'], self.claim['token'],
-                 'sweep_expired')
-        self.report(actions=[{'verb': 'sweep_expired', 'target': 'x'}])
+        action = face.act(self.store, self.claim['id'], self.claim['token'],
+                          'sweep_expired')
+        self.report(actions=[action])
+
+    def test_action_target_and_receipt_must_match_audit(self):
+        action = face.act(self.store, self.claim['id'], self.claim['token'],
+                          'sweep_expired', target='alerts', detail='sweep')
+        wrong_target = dict(action, target='other')
+        with self.assertRaises(ValueError) as caught:
+            self.report(actions=[wrong_target])
+        self.assertIn('target', str(caught.exception))
+        wrong_receipt = dict(action, receipt={'ok': False})
+        with self.assertRaises(ValueError) as caught:
+            self.report(actions=[wrong_receipt])
+        self.assertIn('receipt', str(caught.exception))
+
+    def test_resolved_requires_recovery_evidence_for_claimed_signal(self):
+        action = face.act(self.store, self.claim['id'], self.claim['token'],
+                          'sweep_expired', target='alerts')
+        with self.assertRaises(ValueError) as caught:
+            self.report(outcome='RESOLVED', actions=[action])
+        self.assertIn('recovery', str(caught.exception))
+        evidence = self.evidence('recovery', 'RECOVERED',
+                                 action_audit_id=action['audit_id'])
+        self.report(outcome='RESOLVED', actions=[action], evidence=[evidence])
+
+    def test_no_op_cannot_support_confirmed_healthy(self):
+        action = face.act(self.store, self.claim['id'], self.claim['token'],
+                          'no_op')
+        evidence = self.evidence('health_check', 'HEALTHY',
+                                 action_audit_id=action['audit_id'])
+        with self.assertRaises(ValueError) as caught:
+            self.report(outcome='HEALTHY_CONFIRMED', actions=[action],
+                        evidence=[evidence])
+        self.assertIn('collect_refresh', str(caught.exception))
+
+    def test_stale_projection_is_not_confirmed_healthy(self):
+        face.WIRED.add('collect_refresh')
+        face._EXECUTOR = lambda *_args: {'ok': True, 'summary': {'failed': []}}
+        action = face.act(self.store, self.claim['id'], self.claim['token'],
+                          'collect_refresh')
+        evidence = self.evidence('health_check', 'HEALTHY',
+                                 action_audit_id=action['audit_id'],
+                                 source_updated_at=0)
+        with self.assertRaises(ValueError) as caught:
+            self.report(outcome='HEALTHY_CONFIRMED', actions=[action],
+                        evidence=[evidence])
+        self.assertIn('fresh', str(caught.exception))
+
+    def test_fresh_health_check_has_distinct_outcome(self):
+        face.WIRED.add('collect_refresh')
+        face._EXECUTOR = lambda *_args: {'ok': True, 'summary': {'failed': []}}
+        action = face.act(self.store, self.claim['id'], self.claim['token'],
+                          'collect_refresh')
+        observed = time.time()
+        evidence = self.evidence('health_check', 'HEALTHY',
+                                 action_audit_id=action['audit_id'],
+                                 observed_at=observed,
+                                 source_updated_at=observed)
+        self.report(outcome='HEALTHY_CONFIRMED', actions=[action],
+                    evidence=[evidence])
+        row = self.store.db.execute('SELECT result FROM executions WHERE id=?',
+                                    (self.claim['id'],)).fetchone()
+        self.assertEqual(json.loads(row['result'])['outcome'],
+                         'HEALTHY_CONFIRMED')
+
+    def test_failed_refresh_receipt_cannot_confirm_healthy(self):
+        face.WIRED.add('collect_refresh')
+        face._EXECUTOR = lambda *_args: {
+            'ok': True, 'summary': {'collect': {'failed': ['project: offline']}}}
+        action = face.act(self.store, self.claim['id'], self.claim['token'],
+                          'collect_refresh')
+        observed = time.time()
+        evidence = self.evidence('health_check', 'HEALTHY',
+                                 action_audit_id=action['audit_id'],
+                                 observed_at=observed,
+                                 source_updated_at=observed)
+        with self.assertRaises(ValueError) as caught:
+            self.report(outcome='HEALTHY_CONFIRMED', actions=[action],
+                        evidence=[evidence])
+        self.assertIn('fresh data', str(caught.exception))
 
     def test_wrong_signal_identity_rejected(self):
         with self.assertRaises(ValueError) as caught:
@@ -124,7 +215,10 @@ class ReportTests(FaceRoundBase):
         """BLOCKER-1: the watcher outliving a session that already self-reported
         must not flip its SUCCEEDED verdict into FAILED — fail_round is a
         no-op on any terminal state."""
-        result = {'outcome': 'RESOLVED', 'actions': [], 'signal': 'op:alert:k1'}
+        result = {'schema_version': 2, 'outcome': 'DIAGNOSIS_INCOMPLETE',
+                  'actions': [], 'signal': 'op:alert:k1',
+                  'diagnosis': 'current health evidence unavailable',
+                  'evidence': [self.evidence()]}
         face.report(self.store, self.claim['id'], self.claim['token'], result)
         row = self.store.db.execute('SELECT * FROM executions WHERE id=?',
                                     (self.claim['id'],)).fetchone()
@@ -134,7 +228,8 @@ class ReportTests(FaceRoundBase):
         row = self.store.db.execute('SELECT * FROM executions WHERE id=?',
                                     (self.claim['id'],)).fetchone()
         self.assertEqual(row['state'], 'SUCCEEDED')
-        self.assertEqual(json.loads(row['result'])['outcome'], 'RESOLVED')
+        self.assertEqual(json.loads(row['result'])['outcome'],
+                         'DIAGNOSIS_INCOMPLETE')
 
     def test_ack_failed_binds_failure_to_execution_id(self):
         """MAJOR-2: the FAILED ack must read the execution id from the claim row
