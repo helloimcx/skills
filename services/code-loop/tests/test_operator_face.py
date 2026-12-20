@@ -32,8 +32,13 @@ class FaceRoundBase(unittest.TestCase):
         face._EXECUTOR = None
         self.home = tempfile.mkdtemp(prefix='op-face-')
         self.store = op_store.open_store(self.home)
+        incident_id = op_store.record_incident_occurrence(
+            self.store, project='mocx__skills', kind='loop_stall',
+            object_key='k1', source='alert', payload={'message': 'stall'},
+            now=1_000.0)
         item, _ = op_store.put_signal(self.store, source='alert', kind='loop_stall',
-                                      key='k1', payload={'message': 'stall'},
+                                      key='k1', payload={'message': 'stall',
+                                                         'incident_id': incident_id},
                                       org_repo='mocx__skills', now=1_000.0)
         self.claim = face.claim(self.store, worker='HOST/operator', ttl=1_800,
                                 item_id=item['id'])
@@ -72,6 +77,26 @@ class ActTests(FaceRoundBase):
         with self.assertRaises(ValueError):
             face.act(self.store, self.claim['id'], 999, 'no_op')
 
+    def test_issue_action_persists_fingerprint_marker_and_link(self):
+        seen = {}
+
+        def executor(verb, target, detail):
+            seen.update(verb=verb, target=target, detail=detail)
+            return {'ok': True, 'issue_number': 12,
+                    'issue_url': 'https://github.com/o/r/issues/12'}
+
+        face.WIRED.add('github_create_issue')
+        face._EXECUTOR = executor
+        receipt = face.act(self.store, self.claim['id'], self.claim['token'],
+                           'github_create_issue', 'mocx__skills:Fault',
+                           'latest evidence')
+        incident = op_store.incident_for_execution(self.store, self.claim['id'])
+        self.assertIn('<!-- code-loop-incident:%s -->' % incident['fingerprint'],
+                      seen['detail'])
+        self.assertEqual(receipt['issue_number'], 12)
+        self.assertEqual(incident['issue_number'], 12)
+        self.assertEqual(incident['issue_url'], 'https://github.com/o/r/issues/12')
+
 
 class ReportTests(FaceRoundBase):
     def report(self, **over):
@@ -85,6 +110,22 @@ class ReportTests(FaceRoundBase):
                                     (self.claim['id'],)).fetchone()
         self.assertEqual(row['state'], 'SUCCEEDED')
         self.assertEqual(json.loads(row['result'])['outcome'], 'RESOLVED')
+
+    def test_action_timing_and_report_outcome_are_queryable(self):
+        face.act(self.store, self.claim['id'], self.claim['token'], 'no_op')
+        self.report(outcome='RESOLVED', evidence=['checked current state'])
+        item = self.store.db.execute('SELECT payload FROM work_items WHERE id=?',
+                                     (self.claim['item_id'],)).fetchone()
+        incident_id = json.loads(item['payload'])['incident_id']
+        history = op_store.incident_history(self.store, incident_id)
+        action = next(e for e in history['events']
+                      if e['event_type'] == 'action_completed')
+        report = next(e for e in history['events'] if e['event_type'] == 'report')
+        self.assertGreaterEqual(action['payload']['completed_at'],
+                                action['payload']['started_at'])
+        self.assertEqual(action['payload']['verb'], 'no_op')
+        self.assertEqual(report['payload']['outcome'], 'RESOLVED')
+        self.assertEqual(history['status'], 'RESOLVED')
 
     def test_bad_outcome_rejected(self):
         with self.assertRaises(ValueError) as caught:

@@ -6,6 +6,7 @@ Store class, own state dir under ~/.code-loop/operator/state) — kind
 events/commands semantics for free and makes operator rounds plain
 executions, so the existing view=run component renders them unmodified.
 """
+import hashlib
 import json
 import os
 import time
@@ -34,7 +35,256 @@ def open_store(home=None, check_same_thread=False):
     instance, review BLOCKER-2) — sqlite3 serializes access itself, so the
     connection is opened thread-shared. Project-level stores keep their
     single-thread default."""
-    return Store(state_dir(home), check_same_thread=check_same_thread)
+    store = Store(state_dir(home), check_same_thread=check_same_thread)
+    store.db.executescript('''
+        CREATE TABLE IF NOT EXISTS operator_incidents (
+            id TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL,
+            project TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            object_key TEXT NOT NULL,
+            status TEXT NOT NULL,
+            previous_id TEXT REFERENCES operator_incidents(id),
+            first_seen REAL NOT NULL,
+            last_seen REAL NOT NULL,
+            occurrences INTEGER NOT NULL DEFAULT 1,
+            issue_number INTEGER,
+            issue_url TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_operator_incidents_active
+            ON operator_incidents(fingerprint) WHERE status='ACTIVE';
+        CREATE INDEX IF NOT EXISTS idx_operator_incidents_project
+            ON operator_incidents(project, last_seen DESC);
+        CREATE TABLE IF NOT EXISTS operator_incident_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            incident_id TEXT NOT NULL REFERENCES operator_incidents(id),
+            event_type TEXT NOT NULL,
+            execution_id TEXT,
+            source_event_id TEXT,
+            created_at REAL NOT NULL,
+            payload TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_operator_incident_events_history
+            ON operator_incident_events(incident_id, created_at, id);
+        CREATE TABLE IF NOT EXISTS operator_issue_claims (
+            fingerprint TEXT PRIMARY KEY,
+            owner TEXT NOT NULL,
+            expires_at REAL NOT NULL
+        );
+    ''')
+    event_columns = {row['name'] for row in store.db.execute(
+        'PRAGMA table_info(operator_incident_events)')}
+    if 'source_event_id' not in event_columns:
+        store.db.execute('ALTER TABLE operator_incident_events '
+                         'ADD COLUMN source_event_id TEXT')
+    store.db.execute(
+        'CREATE UNIQUE INDEX IF NOT EXISTS idx_operator_incident_source_event '
+        'ON operator_incident_events(source_event_id) WHERE source_event_id IS NOT NULL')
+    return store
+
+
+def incident_fingerprint(project, kind, object_key):
+    """Stable fault identity: project + fault kind + affected object.
+
+    The source transport is intentionally excluded, so the same fault seen
+    through an alert and a CP event shares one incident. Project and object
+    remain in the identity to prevent unrelated signals from being merged.
+    """
+    identity = json.dumps([str(project or ''), str(kind or ''),
+                           str(object_key or '')], ensure_ascii=False,
+                          separators=(',', ':'))
+    return hashlib.sha256(identity.encode('utf-8')).hexdigest()
+
+
+def acquire_issue_claim(store, fingerprint, now=None, ttl=300):
+    """Acquire a per-fingerprint lease around remote Issue lookup/create.
+
+    The short durable lease serializes same-fault actions across operator
+    rounds and survives process restarts. Expired owners can be reclaimed.
+    """
+    now = time.time() if now is None else now
+    owner = uuid.uuid4().hex
+    with store.transaction():
+        row = store.db.execute(
+            'SELECT owner,expires_at FROM operator_issue_claims '
+            'WHERE fingerprint=?', (fingerprint,)).fetchone()
+        if row is not None and float(row['expires_at']) > now:
+            return None
+        store.db.execute(
+            'INSERT INTO operator_issue_claims(fingerprint,owner,expires_at) '
+            'VALUES (?,?,?) ON CONFLICT(fingerprint) DO UPDATE SET '
+            'owner=excluded.owner,expires_at=excluded.expires_at',
+            (fingerprint, owner, now + float(ttl)))
+    return owner
+
+
+def release_issue_claim(store, fingerprint, owner):
+    with store.transaction():
+        return bool(store.db.execute(
+            'DELETE FROM operator_issue_claims WHERE fingerprint=? AND owner=?',
+            (fingerprint, owner)).rowcount)
+
+
+def incident_for_source_event(store, source_event_id):
+    row = store.db.execute(
+        'SELECT incident_id FROM operator_incident_events WHERE source_event_id=?',
+        (str(source_event_id),)).fetchone()
+    return row['incident_id'] if row is not None else None
+
+
+def append_incident_event(store, incident_id, event_type, payload=None,
+                          execution_id=None, source_event_id=None, now=None):
+    if not incident_id:
+        return None
+    now = time.time() if now is None else now
+    if source_event_id:
+        existing = store.db.execute(
+            'SELECT id FROM operator_incident_events WHERE source_event_id=?',
+            (str(source_event_id),)).fetchone()
+        if existing is not None:
+            return existing['id']
+    cur = store.db.execute(
+        'INSERT INTO operator_incident_events '
+        '(incident_id,event_type,execution_id,source_event_id,created_at,payload) '
+        'VALUES (?,?,?,?,?,?)',
+        (incident_id, event_type, execution_id,
+         str(source_event_id) if source_event_id else None, now,
+         json.dumps(payload or {}, ensure_ascii=False, sort_keys=True)))
+    return cur.lastrowid
+
+
+def record_incident_occurrence(store, *, project, kind, object_key, source,
+                               payload=None, source_event_id=None, now=None):
+    """Attach an observed signal to its active incident or start a recurrence.
+
+    A resolved incident is immutable history. A later signal with the same
+    fingerprint starts a new incident linked through ``previous_id``.
+    """
+    now = time.time() if now is None else now
+    project, kind, object_key = (str(project or ''), str(kind or ''),
+                                 str(object_key or ''))
+    fingerprint = incident_fingerprint(project, kind, object_key)
+    with store.transaction():
+        if source_event_id:
+            existing = store.db.execute(
+                'SELECT incident_id FROM operator_incident_events '
+                'WHERE source_event_id=?', (str(source_event_id),)).fetchone()
+            if existing is not None:
+                return existing['incident_id']
+        row = store.db.execute(
+            "SELECT * FROM operator_incidents WHERE fingerprint=? "
+            "AND status='ACTIVE'", (fingerprint,)).fetchone()
+        if row is not None:
+            incident_id = row['id']
+            store.db.execute(
+                'UPDATE operator_incidents SET last_seen=?, occurrences=occurrences+1 '
+                'WHERE id=? AND status=\'ACTIVE\'', (now, incident_id))
+        else:
+            previous = store.db.execute(
+                'SELECT id FROM operator_incidents WHERE fingerprint=? '
+                'ORDER BY last_seen DESC, id DESC LIMIT 1', (fingerprint,)).fetchone()
+            incident_id = uuid.uuid4().hex
+            store.db.execute(
+                'INSERT INTO operator_incidents '
+                '(id,fingerprint,project,kind,object_key,status,previous_id,'
+                'first_seen,last_seen,occurrences) VALUES (?,?,?,?,?,?,?,?,?,1)',
+                (incident_id, fingerprint, project, kind, object_key, 'ACTIVE',
+                 previous['id'] if previous else None, now, now))
+        append_incident_event(store, incident_id, 'signal', {
+            'source': source, 'project': project, 'kind': kind,
+            'object_key': object_key, 'payload': payload or {}},
+            source_event_id=source_event_id, now=now)
+    return incident_id
+
+
+def resolve_incident(store, incident_id, evidence=None, now=None):
+    """Close an active occurrence without deleting its event history."""
+    if not incident_id:
+        return False
+    now = time.time() if now is None else now
+    with store.transaction():
+        changed = store.db.execute(
+            "UPDATE operator_incidents SET status='RESOLVED', last_seen=? "
+            "WHERE id=? AND status='ACTIVE'", (now, incident_id)).rowcount
+        if changed:
+            append_incident_event(store, incident_id, 'resolved',
+                                  evidence or {}, now=now)
+    return bool(changed)
+
+
+def resolve_incidents(store, project, object_key, evidence=None, now=None):
+    rows = store.db.execute(
+        "SELECT id FROM operator_incidents WHERE project=? AND object_key=? "
+        "AND status='ACTIVE' ORDER BY first_seen", (str(project or ''),
+                                                       str(object_key or ''))).fetchall()
+    return sum(resolve_incident(store, row['id'], evidence=evidence, now=now)
+               for row in rows)
+
+
+def link_incident_issue(store, incident_id, number, url='', execution_id=None,
+                        now=None):
+    """Persist the platform issue linked to a fault occurrence."""
+    if not incident_id or number is None:
+        return False
+    now = time.time() if now is None else now
+    with store.transaction():
+        row = store.db.execute('SELECT issue_number FROM operator_incidents '
+                               'WHERE id=?', (incident_id,)).fetchone()
+        if row is None:
+            return False
+        if row['issue_number'] is None:
+            store.db.execute('UPDATE operator_incidents SET issue_number=?,issue_url=? '
+                             'WHERE id=?', (int(number), str(url or ''), incident_id))
+        append_incident_event(store, incident_id, 'issue_linked',
+                              {'number': int(number), 'url': str(url or '')},
+                              execution_id=execution_id, now=now)
+    return True
+
+
+def incident_history(store, incident_id, limit=200):
+    incident = store.db.execute('SELECT * FROM operator_incidents WHERE id=?',
+                                (incident_id,)).fetchone()
+    if incident is None:
+        return None
+    events = store.db.execute(
+        'SELECT event_type,execution_id,created_at,payload '
+        'FROM operator_incident_events WHERE incident_id=? '
+        'ORDER BY created_at,id LIMIT ?', (incident_id, int(limit))).fetchall()
+    result = dict(incident)
+    result['events'] = [dict(event, payload=json.loads(event['payload']))
+                        for event in events]
+    return result
+
+
+def incident_for_execution(store, execution_id):
+    row = store.db.execute(
+        'SELECT w.payload FROM executions e JOIN work_items w ON w.id=e.item_id '
+        'WHERE e.id=?', (execution_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        payload = json.loads(row['payload'])
+    except (TypeError, ValueError):
+        return None
+    incident_id = payload.get('incident_id')
+    if not incident_id:
+        return None
+    incident = store.db.execute('SELECT * FROM operator_incidents WHERE id=?',
+                                (incident_id,)).fetchone()
+    return dict(incident) if incident is not None else None
+
+
+def recent_incidents(store, project=None, limit=20):
+    if project:
+        rows = store.db.execute(
+            'SELECT * FROM operator_incidents WHERE project=? '
+            'ORDER BY last_seen DESC,id DESC LIMIT ?',
+            (str(project), int(limit))).fetchall()
+    else:
+        rows = store.db.execute(
+            'SELECT * FROM operator_incidents ORDER BY last_seen DESC,id DESC LIMIT ?',
+            (int(limit),)).fetchall()
+    return [dict(row) for row in rows]
 
 
 def log_path(home=None):

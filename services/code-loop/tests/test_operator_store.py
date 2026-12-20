@@ -110,6 +110,81 @@ class OperatorStoreTests(unittest.TestCase):
         self.assertNotEqual(op_store.signal_key('alert', 'x'),
                             op_store.signal_key('cp_event', 'x'))
 
+    def test_incident_occurrences_are_scoped_and_recurrences_preserve_history(self):
+        store = op_store.open_store(self.home)
+        try:
+            first = op_store.record_incident_occurrence(
+                store, project='org__repo', kind='loop_stall',
+                object_key='worker-1', source='alert', payload={'count': 1},
+                now=10)
+            ongoing = op_store.record_incident_occurrence(
+                store, project='org__repo', kind='loop_stall',
+                object_key='worker-1', source='cp_event', payload={'count': 2},
+                now=20)
+            other_project = op_store.record_incident_occurrence(
+                store, project='other__repo', kind='loop_stall',
+                object_key='worker-1', source='alert', payload={}, now=21)
+            other_object = op_store.record_incident_occurrence(
+                store, project='org__repo', kind='loop_stall',
+                object_key='worker-2', source='alert', payload={}, now=22)
+
+            self.assertEqual(first, ongoing)
+            self.assertNotEqual(first, other_project)
+            self.assertNotEqual(first, other_object)
+            op_store.resolve_incident(store, first, now=30, evidence={'check': 'clear'})
+            recurrence = op_store.record_incident_occurrence(
+                store, project='org__repo', kind='loop_stall',
+                object_key='worker-1', source='alert', payload={}, now=40)
+            self.assertNotEqual(first, recurrence)
+
+            history = op_store.incident_history(store, recurrence)
+            self.assertEqual(history['previous_id'], first)
+            self.assertEqual(history['status'], 'ACTIVE')
+            prior = op_store.incident_history(store, first)
+            self.assertEqual(prior['status'], 'RESOLVED')
+            self.assertEqual([e['event_type'] for e in prior['events']],
+                             ['signal', 'signal', 'resolved'])
+        finally:
+            store.db.close()
+
+    def test_incident_issue_claim_is_exclusive_and_recoverable_after_expiry(self):
+        store = op_store.open_store(self.home)
+        try:
+            first = op_store.acquire_issue_claim(store, 'fingerprint', now=10,
+                                                ttl=20)
+            self.assertIsNotNone(first)
+            self.assertIsNone(op_store.acquire_issue_claim(
+                store, 'fingerprint', now=15, ttl=20))
+            self.assertTrue(op_store.release_issue_claim(
+                store, 'fingerprint', first))
+            second = op_store.acquire_issue_claim(store, 'fingerprint', now=16,
+                                                 ttl=20)
+            self.assertIsNotNone(second)
+            self.assertIsNotNone(op_store.acquire_issue_claim(
+                store, 'fingerprint', now=36, ttl=20))
+        finally:
+            store.db.close()
+
+    def test_incident_history_survives_store_reopen(self):
+        store = op_store.open_store(self.home)
+        incident_id = op_store.record_incident_occurrence(
+            store, project='org__repo', kind='sync.failed', object_key='entity-1',
+            source='cp_event', payload={'attempt': 1}, now=10)
+        store.db.close()
+
+        reopened = op_store.open_store(self.home)
+        try:
+            again = op_store.record_incident_occurrence(
+                reopened, project='org__repo', kind='sync.failed',
+                object_key='entity-1', source='cp_event', payload={'attempt': 2},
+                now=20)
+            history = op_store.incident_history(reopened, incident_id)
+            self.assertEqual(again, incident_id)
+            self.assertEqual(history['occurrences'], 2)
+            self.assertEqual(len(history['events']), 2)
+        finally:
+            reopened.db.close()
+
     def test_open_store_is_thread_shared(self):
         """MAJOR-2: the operator store is opened once on the serve main thread
         and executed from HTTP handler threads — the connection must be opened

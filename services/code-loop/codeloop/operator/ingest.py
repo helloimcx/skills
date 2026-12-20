@@ -76,7 +76,8 @@ def allowed(cfg, source, kind):
 
 
 def check_and_record(store, cfg, *, source, kind, key, payload, org_repo='',
-                     severity='', now=None, fresh=True, home=None, manual=False):
+                     severity='', now=None, fresh=True, home=None, manual=False,
+                     incident_event_id=None):
     """Run one signal through the gate; fired → operator work item + command.
     manual=True (dashboard trigger) bypasses cooldown and the daily cap —
     human intent — but keeps the same-signal single-live-round dedup."""
@@ -89,6 +90,14 @@ def check_and_record(store, cfg, *, source, kind, key, payload, org_repo='',
                          kind=kind, key=key,
                          reason='rule not whitelisted' if source == 'alert'
                          else 'kind not watched')
+    if incident_event_id:
+        existing_incident = op_store.incident_for_source_event(
+            store, incident_event_id)
+        if existing_incident:
+            return _decision(store, home, decision='skipped_duplicate',
+                             source=source, kind=kind, key=key,
+                             incident_id=existing_incident,
+                             reason='event was already recorded')
     sig = '%s|%s' % (source, kind + ':' + key)
     last = _meta_get(store, 'operator_last:' + sig)
     if not manual and last is not None and now - float(last) < cfg['cooldown_minutes'] * 60:
@@ -106,8 +115,16 @@ def check_and_record(store, cfg, *, source, kind, key, payload, org_repo='',
     if not fresh:
         return _decision(store, home, decision='stale_noop', source=source,
                          kind=kind, key=key, reason='signal no longer present')
+    object_key = payload.get('entity') if isinstance(payload, dict) else None
+    if not isinstance(object_key, str) or not object_key:
+        object_key = key
+    incident_id = op_store.record_incident_occurrence(
+        store, project=org_repo, kind=kind, object_key=object_key,
+        source=source, payload=payload, source_event_id=incident_event_id,
+        now=now)
+    item_payload = dict(payload or {}, incident_id=incident_id)
     item, _created = op_store.put_signal(store, source=source, kind=kind, key=key,
-                                         payload=payload, org_repo=org_repo,
+                                         payload=item_payload, org_repo=org_repo,
                                          severity=severity, now=now)
     row = store.db.execute('SELECT rowid FROM work_items WHERE id=?',
                            (item['id'],)).fetchone()
@@ -115,7 +132,7 @@ def check_and_record(store, cfg, *, source, kind, key, payload, org_repo='',
     _meta_set(store, 'operator_last:' + sig, now)
     _meta_set(store, 'operator_cap:' + today, fired_today + 1)
     return _decision(store, home, decision='fired', source=source, kind=kind,
-                     key=key, item=item)
+                     key=key, item=item, incident_id=incident_id)
 
 
 def _enqueue_round(store, cfg, source, payload, number):
@@ -164,10 +181,14 @@ def ingest_event(store, cfg, kind, payload, project='', now=None, fresh=True,
                                   else payload.get('summary')),
                          fail_reason=payload.get('fail_reason'))
     if kind == 'worker.loop_resolved':
+        entity = payload.get('entity') or ''
+        resolved = op_store.resolve_incidents(
+            store, project, entity, evidence={'event_id': event_id, 'kind': kind},
+            now=now)
         return _decision(store, home, decision='resolved', source='cp_event',
                          kind=kind,
-                         key='%s|%s' % (project, payload.get('entity') or ''),
-                         event_id=event_id)
+                         key='%s|%s' % (project, entity),
+                         event_id=event_id, incidents_resolved=resolved)
     if kind in ('pr.handler_repair_needed', 'worker.loop_stalled'):
         return _ingest_worker_task_event(
             store, cfg, kind, payload, project, dispatcher=dispatcher,
@@ -175,7 +196,9 @@ def ingest_event(store, cfg, kind, payload, project='', now=None, fresh=True,
     key = '%s|%s|%s' % (kind, project, payload.get('entity') or '')
     return check_and_record(store, cfg, source='cp_event', kind=kind, key=key,
                             payload=dict(payload, project=project), org_repo=project,
-                            severity='high', now=now, fresh=fresh, home=home)
+                            severity='high', now=now, fresh=fresh, home=home,
+                            incident_event_id=('cp-event:%s:%s' % (project, event_id)
+                                               if event_id is not None else None))
 
 
 def _ingest_worker_task_event(store, cfg, kind, payload, project, *,

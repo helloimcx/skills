@@ -14,6 +14,8 @@ project-credential face). Merge/deploy/restart/delete have no verb at all —
 they are WAIT_HUMAN territory by construction.
 """
 import json
+import re
+import time
 
 from . import store as op_store
 
@@ -95,9 +97,65 @@ def act(store, execution, token, verb, target='', detail='', now=None):
         raise ValueError(
             'OPERATOR_VERB_NOT_WIRED: %s awaits its serve-side face; '
             'report ESCALATED_HUMAN instead' % verb)
-    receipt = _execute(store, verb, target, detail)
+    item_row = store.db.execute(
+        'SELECT w.payload FROM executions e JOIN work_items w ON w.id=e.item_id '
+        'WHERE e.id=?', (execution,)).fetchone()
+    try:
+        item_payload = json.loads(item_row['payload']) if item_row else {}
+    except (TypeError, ValueError):
+        item_payload = {}
+    incident_id = item_payload.get('incident_id')
+    incident = None
+    if incident_id:
+        incident_row = store.db.execute(
+            'SELECT fingerprint FROM operator_incidents WHERE id=?',
+            (incident_id,)).fetchone()
+        incident = dict(incident_row) if incident_row else None
+    action_detail = detail
+    if incident and verb in ('github_create_issue', 'gitea_create_issue',
+                             'escalate_human'):
+        marker = '<!-- code-loop-incident:%s -->' % incident['fingerprint']
+        if marker not in action_detail:
+            action_detail = (action_detail.rstrip() + '\n\n' + marker).strip()
+    started_at = time.time() if now is None else now
+    op_store.append_incident_event(
+        store, incident_id, 'action_started',
+        {'verb': verb, 'target': target, 'detail': action_detail,
+         'started_at': started_at}, execution_id=execution, now=started_at)
+    try:
+        receipt = _execute(store, verb, target, action_detail)
+    except Exception as exc:
+        completed_at = time.time()
+        op_store.append_incident_event(
+            store, incident_id, 'action_failed',
+            {'verb': verb, 'target': target, 'started_at': started_at,
+             'completed_at': completed_at, 'error': str(exc)},
+            execution_id=execution, now=completed_at)
+        raise
+    completed_at = time.time()
+    op_store.append_incident_event(
+        store, incident_id, 'action_completed',
+        {'verb': verb, 'target': target, 'started_at': started_at,
+         'completed_at': completed_at, 'receipt': receipt},
+        execution_id=execution, now=completed_at)
+    issue_number = receipt.get('issue_number') if isinstance(receipt, dict) else None
+    issue_url = receipt.get('issue_url') if isinstance(receipt, dict) else None
+    output = receipt.get('output', '') if isinstance(receipt, dict) else ''
+    if issue_number is None and output:
+        match = re.search(r'https?://[^\s]+/issues/(\d+)', str(output))
+        if match:
+            issue_number = int(match.group(1))
+            issue_url = match.group(0)
+    if issue_number is None and verb in ('github_comment_issue', 'gitea_comment_issue'):
+        _, _, issue_ref = (target or '').partition(':')
+        match = re.fullmatch(r'#?(\d+)', issue_ref.strip())
+        if match:
+            issue_number = int(match.group(1))
+    if issue_number is not None:
+        op_store.link_incident_issue(store, incident_id, issue_number, issue_url,
+                                     execution_id=execution, now=completed_at)
     store.event(SELF_PREFIX + 'act', {'execution': execution, 'verb': verb,
-                                      'target': target, 'detail': detail,
+                                      'target': target, 'detail': action_detail,
                                       'worker': row['worker'], 'receipt': receipt})
     return receipt
 
@@ -172,9 +230,32 @@ def report(store, execution, token, result):
     outbox obligations for operator rounds → SUCCEEDED), lease release."""
     row = store.guard(execution, token)
     validate_report(store, execution, result)
+    incident = op_store.incident_for_execution(store, execution)
+    now = time.time()
     with store.transaction():
         store.db.execute('UPDATE executions SET result=? WHERE id=?',
                          (json.dumps(result, ensure_ascii=False), execution))
+        if incident:
+            op_store.append_incident_event(
+                store, incident['id'], 'report',
+                {'outcome': result.get('outcome'),
+                 'diagnosis': result.get('diagnosis'),
+                 'actions': result.get('actions') or [],
+                 'evidence': result.get('evidence') or []},
+                execution_id=execution, now=now)
+            if result.get('outcome') in ('RESOLVED', 'FALSE_POSITIVE_NOOP'):
+                status = ('FALSE_POSITIVE' if result['outcome'] == 'FALSE_POSITIVE_NOOP'
+                          else 'RESOLVED')
+                changed = store.db.execute(
+                    "UPDATE operator_incidents SET status=?,last_seen=? "
+                    "WHERE id=? AND status='ACTIVE'",
+                    (status, now, incident['id'])).rowcount
+                if changed:
+                    op_store.append_incident_event(
+                        store, incident['id'], status.lower(),
+                        {'outcome': result.get('outcome'),
+                         'evidence': result.get('evidence') or []},
+                        execution_id=execution, now=now)
         resources = store.finalize_locked(execution)
     if resources:
         store._release_locks(resources, execution, row['token'])

@@ -272,6 +272,109 @@ def _github(args):
     return {'ok': True, 'output': (done.stdout or '')[-400:]}
 
 
+def _github_json(args):
+    """Run a gh command whose stdout is a complete JSON value."""
+    import subprocess
+    exe = shutil.which('gh')
+    if exe is None:
+        raise ValueError('OPERATOR_GITHUB_MISSING: gh CLI not on PATH')
+    try:
+        done = subprocess.run([exe] + args, capture_output=True, text=True,
+                              encoding='utf-8', errors='replace', timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError('OPERATOR_GITHUB_FAILED: %s' % exc) from None
+    if done.returncode != 0:
+        raise ValueError('OPERATOR_GITHUB_FAILED: %s' % (done.stderr or done.stdout))
+    try:
+        return json.loads(done.stdout or '[]')
+    except ValueError:
+        raise ValueError('OPERATOR_GITHUB_INVALID_RESPONSE: issue list was not JSON') from None
+
+
+def _github_create_or_reuse_issue_unlocked(repo, title, body):
+    """Create an issue or append evidence to its open incident-linked issue.
+
+    The marker is a stable fault fingerprint supplied by ``face.act``. Every
+    create first checks open issue facts. If create returns an ambiguous
+    failure, it checks again before reporting uncertainty so a caller cannot
+    blindly repeat a potentially successful write.
+    """
+    marker_match = re.search(r'<!-- code-loop-incident:[0-9a-f]{64} -->', body or '')
+    marker = marker_match.group(0) if marker_match else None
+
+    def find_existing():
+        issues = _github_json(['issue', 'list', '--repo', repo, '--state', 'open',
+                               '--limit', '1000', '--json', 'number,url,body'])
+        if not isinstance(issues, list):
+            raise ValueError('OPERATOR_GITHUB_INVALID_RESPONSE: expected issue list')
+        if len(issues) >= 1000:
+            raise ValueError('OPERATOR_GITHUB_ISSUE_SEARCH_INCOMPLETE: open issue list '
+                             'reached 1000; refusing a potentially duplicate create')
+        if marker:
+            for issue in issues:
+                if isinstance(issue, dict) and marker in str(issue.get('body') or ''):
+                    return issue
+        return None
+
+    if marker:
+        existing = find_existing()
+        if existing is not None:
+            evidence = re.sub(r'\s*' + re.escape(marker) + r'\s*$', '',
+                              body or '').strip()
+            if evidence:
+                _github(['issue', 'comment', str(existing['number']),
+                         '--repo', repo, '--body', evidence])
+            url = existing.get('url') or ''
+            return {'ok': True, 'reused': True,
+                    'issue_number': int(existing['number']),
+                    'issue_url': url, 'output': url}
+
+    try:
+        receipt = _github(['issue', 'create', '--repo', repo, '--title', title,
+                           '--body', body or title])
+    except ValueError as exc:
+        if marker:
+            try:
+                existing = find_existing()
+            except ValueError:
+                existing = None
+            if existing is not None:
+                evidence = re.sub(r'\s*' + re.escape(marker) + r'\s*$', '',
+                                  body or '').strip()
+                if evidence:
+                    _github(['issue', 'comment', str(existing['number']),
+                             '--repo', repo, '--body', evidence])
+                url = existing.get('url') or ''
+                return {'ok': True, 'reused': True,
+                        'issue_number': int(existing['number']),
+                        'issue_url': url, 'output': url}
+        raise ValueError('OPERATOR_GITHUB_CREATE_UNCERTAIN: %s; reconcile the open '
+                         'incident marker before retrying' % exc) from None
+
+    output = str(receipt.get('output') or '') if isinstance(receipt, dict) else ''
+    url_match = re.search(r'https://github\.com/[^\s]+/issues/(\d+)', output)
+    if url_match:
+        receipt = dict(receipt, issue_number=int(url_match.group(1)),
+                       issue_url=url_match.group(0))
+    return receipt
+
+
+def _github_create_or_reuse_issue(repo, title, body, lock_store=None):
+    """Serialize same-fingerprint writes before looking up or creating an issue."""
+    marker_match = re.search(r'<!-- code-loop-incident:([0-9a-f]{64}) -->', body or '')
+    if marker_match is None or lock_store is None:
+        return _github_create_or_reuse_issue_unlocked(repo, title, body)
+    fingerprint = marker_match.group(1)
+    owner = op_store.acquire_issue_claim(lock_store, fingerprint)
+    if owner is None:
+        raise ValueError('OPERATOR_GITHUB_CREATE_IN_PROGRESS: same incident is being '
+                         'checked by another round; retry after it finishes')
+    try:
+        return _github_create_or_reuse_issue_unlocked(repo, title, body)
+    finally:
+        op_store.release_issue_claim(lock_store, fingerprint, owner)
+
+
 def _gitea(args):
     """One gitea CLI invocation (machine-local deploy; the CLI carries its
     own auth). Raises a domain code on any failure."""
@@ -365,7 +468,15 @@ def make_executor(projects_root, dispatcher, refresh_fn, dash_db=None):
             if verb == 'escalate_human' and not title.startswith('[❓needs-human]'):
                 title = '[❓needs-human] ' + title
             if is_github:
-                return _github(['issue', 'create', '--repo', cli_repo, '--title', title, '--body', detail or title])
+                body = detail or title
+                if not re.search(r'<!-- code-loop-incident:[0-9a-f]{64} -->', body):
+                    return _github_create_or_reuse_issue(cli_repo, title, body)
+                issue_store = op_store.open_store()
+                try:
+                    return _github_create_or_reuse_issue(
+                        cli_repo, title, body, lock_store=issue_store)
+                finally:
+                    issue_store.db.close()
             return _gitea(['issue', 'create', '--repo', cli_repo, '-t', title, '-b', detail or title])
         raise ValueError('OPERATOR_VERB_NOT_WIRED: %s' % verb)
 
