@@ -29,6 +29,20 @@ PR 工作项版本保留 head/base SHA、PR/Issue 内容、评审、检查和考
 
 若服务持续占用多个 CPU 核心，先保留进程采样。2026-10-23 的故障中，约 600% CPU 对应 6 个线程停留在 `sqlite3_reset → sqlite3_db_release_memory → purgeableCacheShrink`；代码中存在无锁共用面板连接的缺陷。修复消除了这一危险访问模式，原生缓存内部异常的完整触发过程仍未确定。已经卡住的旧线程需要在应用修复后重启服务才能退出。
 
+## 按项目成效统计 API
+
+面板提供只读 `GET /api/performance`，查询必须指定精确项目键和时间窗，例如：
+
+```text
+/api/performance?project=helloimcx__skills&from=2026-12-01&to=2027-01-01&timezone=Asia/Shanghai&basis=start&limit=50&offset=0
+```
+
+`from` 包含、`to` 不包含。日期和无时区时间按 IANA `timezone` 解释；带 UTC offset 的时间按自身 offset 解释。`basis=start|outcome|platform` 分别按 execution 开始、终结事件或关联的 Issue/PR 平台时间选取 execution。窗口最长 366 天，最多读取 20,000 条 execution 和 50,000 条生命周期事件；页面大小最多 200，超出数据上限时应缩小窗口。
+
+返回的 `business_outcomes` 按 loop 分开计数：Handler 只有收到 `create_pr` / `edit_pr` 收据且没有等待条件才算有效交付；Reviewer 判词与关联 PR 的合并分别列出；Discover 的 `REJECTED` 表示成功完成且没有新发现。顶层 `platform` 按同一项目和 outbox receipt 中的 Issue/PR 编号去重；不在 CP 收据中出现的仓库 PR 合并会单独标成未归因。队列当前存量与窗口内流量分开，未镜像重开事件时 `backlog_delta` 为 `null`。
+
+`durations` 只使用相邻且实际记录的 claim、bind、verification evidence、report、publish 和 terminal 时间，附带 P50/P90、样本数及覆盖率。跨越窗口边界或缺少阶段事实的任务仍保留在 execution 结果中，但对应耗时为 `null` 并计入 censored 数。数据新鲜度来自最近成功 collect；token 和费用未进入镜像时明确返回 `null`，不以零代替未知。
+
 ## 考题文件 `.code-loop/verify.json`（2026-09-17 起，考题唯一源）
 
 review 验证标准放在**各项目仓库**的这个文件里（仅两键；机器配置同名键降级为迁移回退）：

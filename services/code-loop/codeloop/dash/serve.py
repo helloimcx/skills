@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import collect, historyapi, notify, store
+from . import collect, historyapi, metricsapi, notify, store
 from .runapi import AGENT_RUN_ID_RE, EXEC_ID_RE, run_detail
 from ..cp.commands import validated_spawn_options
 from ..cp.github import GitHub
@@ -229,6 +229,13 @@ def route(db, path, query, config=None, now=None):
         return _api_run(db, query)
     if path == '/api/history':
         return 'application/json', 200, historyapi.history(db, query)
+    if path == '/api/performance':
+        try:
+            return 'application/json', 200, metricsapi.performance(db, query, now=moment)
+        except KeyError:
+            return 'application/json', 404, {'error': 'unknown project'}
+        except ValueError as exc:
+            return 'application/json', 400, {'error': str(exc)}
     if path == '/api/operator':
         return 'application/json', 200, operator_ledger(db, query)
     return 'application/json', 404, {'error': 'not found'}
