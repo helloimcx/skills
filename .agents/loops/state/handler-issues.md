@@ -1,6 +1,6 @@
 # handler 处置台账
 
-## 快照表（2026-12-06，全量 Open Issues）
+## 快照表（2026-12-10，全量 Open Issues）
 
 | # | 标题 | 状态 | 理由 |
 |---|------|------|------|
@@ -27,7 +27,7 @@
 | 29 | [❓needs-human] [code-loop][Operator] discover 定时循环因 Codex 用量额度超限失败，两个项目 discover 已停滞约 42 小时 | OPEN | 等待后续 Handler 轮 |
 | 27 | [vibe-coding][P2] 按项目实际能力约束架构文档同步与 lint:arch 门禁 | OPEN | 等待后续 Handler 轮 |
 | 21 | [code-loop][Operator] 增加模型可用性、调用预算与显式备选模型策略 | OPEN | 等待后续 Handler 轮 |
-| 20 | [code-loop][Operator] 增加隔离演练模式，验证异常发现、诊断与拟执行动作 | OPEN | 等待后续 Handler 轮 |
+| 20 | [code-loop][Operator] 增加隔离演练模式，验证异常发现、诊断与拟执行动作 | OPEN | PR #54 增加显式 model-assisted 演练，等待 Reviewer 复审与合并 |
 | 19 | [code-loop][Operator] 增加同类故障聚合、Issue 复用与历史处置经验查询 | OPEN | 等待后续 Handler 轮 |
 | 18 | [code-loop][Operator] 增加事故时间线与回放视图，串联信号、诊断、动作和恢复 | OPEN | 等待后续 Handler 轮 |
 | 17 | [code-loop][Operator] 增加“为什么没动”解释器，定位 Issue、PR 与 Worker 阻塞原因 | OPEN | 等待后续 Handler 轮 |
@@ -39,6 +39,12 @@
 
 ## 轮次日志
 
+- 2026-12-06 / 处理 repair:54（PR #54，关联 Issue #20）：用隔离场景事实验证 dashboard 信号规则与 Operator gate；增加诊断、动作 allowlist、intent recorder 及错误信号/诊断/动作的失败断言。
+
+- 2026-12-10 / 处理 repair:54（PR #54，关联 Issue #20）：复用生产 WorkerTaskExecutor 诊断 prompt/解析器及 action allowlist，增加需显式 opt-in 的 model-assisted 演练，记录 agent/model/预算/实际调用；所有动作仅记录意图。
+
+
+- 2026-11-10 / 处理 Issue #20：新增 Operator 隔离演练 CLI，使用临时存储通过正式信号门并校验三个内置场景；等待发布结果。
 - 2026-10-26 / 处理 Issue #26：更新 Reviewer 与运行时契约并增加回归测试；PR 发布后刷新台账状态。
 - 2026-10-28 / 处理 repair:34（PR #34，关联 Issue #26）：补充批准与验证失败报告示例的 CP schema/action 回归覆盖；等待 Handler 修复发布。
 - 2026-10-31 / 处理 repair:37（PR #37，关联 Issue #25）：合并最新 main 并解决台账 add/add 冲突，保留每个 Open Issue 的独立行。

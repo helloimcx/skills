@@ -925,29 +925,17 @@ class WorkerTaskExecutor:
         worker = self.agent.worker_factory(cfg)
         evidence = self._collect_evidence(task, row, cfg, worker)
         allowed = set(task.get('allowed_actions') or ()) & set(MAINTENANCE_ACTIONS)
-        prompt = (
-            'Analyze only the supplied timestamped evidence for this worker task. '
-            'Do not execute tools or assume missing facts. Return one JSON object: '
-            '{"summary": string, "findings": [{"claim": string, "evidence": string}], '
-            '"actions": [{"id": string}]}. Choose actions only from allowed_actions; '
-            'never invent arguments, shell, paths, or targets. The worker will check '
-            'every requested action again before execution.\n\n'
-            'allowed_actions=%s\nEVIDENCE_JSON=%s' % (
-                json.dumps(sorted(allowed)),
-                json.dumps(evidence, ensure_ascii=False, sort_keys=True)))
+        prompt = build_diagnosis_prompt(evidence, allowed)
         stdout, log_path = self._run_session(task, agent_name, argv, prompt, row['repo_cwd'])
+        answer = parse_diagnosis_response(stdout)
+        summary = answer['summary']
+        findings = answer['findings']
+        requested = answer['actions']
         text = self._output_text(stdout)
-        if not text:
-            raise ValueError('DIAGNOSIS_OUTPUT_EMPTY')
-        answer = _extract_json_object(text)
-        if answer is None:
-            answer = {'summary': text[-4000:], 'findings': [], 'actions': []}
-        summary = answer.get('summary') if isinstance(answer.get('summary'), str) else text
-        findings = answer.get('findings') if isinstance(answer.get('findings'), list) else []
-        requested = answer.get('actions') if isinstance(answer.get('actions'), list) else []
         actions, rejected = self._run_requested_actions(
             task, row, cfg, worker, evidence, requested, allowed)
-        return {'summary': summary[:4000], 'findings': _bounded_findings(findings),
+        return {'category': answer['category'], 'summary': summary[:4000],
+                'findings': _bounded_findings(findings),
                 'evidence': evidence, 'actions': actions,
                 'rejected_actions': rejected, 'log_path': log_path,
                 'session_id': (self._session_ids(stdout, text) or [None])[0]}
@@ -987,11 +975,8 @@ class WorkerTaskExecutor:
                                requested, allowed):
         actions, rejected = [], []
         seen = set()
-        for request in requested[:10]:
-            action_id = request.get('id') if isinstance(request, dict) else request
-            if not isinstance(action_id, str) or action_id not in allowed:
-                rejected.append(str(action_id)[:200])
-                continue
+        normalized, rejected = normalize_requested_actions(requested, allowed)
+        for action_id in normalized:
             if action_id in seen:
                 actions.append({'id': action_id, 'state': 'DUPLICATE_ACTION',
                                 'recorded_at': self.clock()})
@@ -1108,6 +1093,50 @@ def _extract_json_object(text):
         if isinstance(value, dict):
             return value
     return None
+
+
+def build_diagnosis_prompt(evidence, allowed_actions):
+    """Build the shared production prompt from timestamped evidence."""
+    return (
+        'Analyze only the supplied timestamped evidence for this worker task. '
+        'Do not execute tools or assume missing facts. Return one JSON object: '
+        '{"category": string, "summary": string, '
+        '"findings": [{"claim": string, "evidence": string}], '
+        '"actions": [{"id": string}]}. Choose actions only from allowed_actions; '
+        'never invent arguments, shell, paths, or targets. The worker will check '
+        'every requested action again before execution.\n\n'
+        'allowed_actions=%s\nEVIDENCE_JSON=%s' % (
+            json.dumps(sorted(allowed_actions)),
+            json.dumps(evidence, ensure_ascii=False, sort_keys=True)))
+
+
+def parse_diagnosis_response(stdout):
+    """Parse the shared production diagnosis shape without dispatching actions."""
+    text = WorkerTaskExecutor._output_text(stdout)
+    if not text:
+        raise ValueError('DIAGNOSIS_OUTPUT_EMPTY')
+    answer = _extract_json_object(text)
+    if answer is None:
+        answer = {'summary': text[-4000:], 'findings': [], 'actions': []}
+    return {
+        'category': answer.get('category') if isinstance(answer.get('category'), str) else '',
+        'summary': answer.get('summary') if isinstance(answer.get('summary'), str) else text,
+        'findings': _bounded_findings(answer.get('findings')
+                                      if isinstance(answer.get('findings'), list) else []),
+        'actions': answer.get('actions') if isinstance(answer.get('actions'), list) else [],
+    }
+
+
+def normalize_requested_actions(requested, allowed):
+    """Apply the production action allowlist to model-selected action ids."""
+    actions, rejected = [], []
+    for request in requested[:10]:
+        action_id = request.get('id') if isinstance(request, dict) else request
+        if not isinstance(action_id, str) or action_id not in allowed:
+            rejected.append(str(action_id)[:200])
+            continue
+        actions.append(action_id)
+    return actions, rejected
 
 
 def _bounded_value(value, depth=0):
