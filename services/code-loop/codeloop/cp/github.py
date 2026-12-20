@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import time
@@ -146,9 +147,33 @@ class GitHub:
             if not raw_bytes:
                 return {}
             return json.loads(raw_bytes.decode('utf-8'))
+        except HTTPError as exc:
+            # Preserve only a sanitized rate-limit signal and numeric status
+            # for preflight classification; never retain header values, body,
+            # or a credential-bearing URL.
+            code = int(exc.code)
+            headers = exc.headers or {}
+            rate_limited = (
+                str(headers.get('X-RateLimit-Remaining', '')).strip() == '0'
+                or bool(headers.get('Retry-After')))
+            exc.close()
+            suffix = '_RATE_LIMITED' if code == 403 and rate_limited else ''
+            raise GitHubError('HTTP_STATUS_%d%s' % (code, suffix)) from None
         except (URLError, OSError, ValueError, http.client.HTTPException) as exc:
             # Do not expose tokens or server bodies. Never automatically retry writes.
-            raise GitHubError('%s %s failed (%s)' % (method, path, type(exc).__name__)) from None
+            if isinstance(exc, URLError):
+                reason = exc.reason
+                if isinstance(reason, TimeoutError):
+                    code = 'NETWORK_TIMEOUT'
+                elif isinstance(reason, socket.gaierror):
+                    code = 'NETWORK_DNS_FAILED'
+                elif isinstance(reason, OSError):
+                    code = 'NETWORK_UNAVAILABLE'
+                else:
+                    code = 'NETWORK_UNKNOWN'
+            else:
+                code = 'REQUEST_FAILED_' + type(exc).__name__.upper()
+            raise GitHubError(code) from None
 
     @staticmethod
     def _object(value, fields=()):

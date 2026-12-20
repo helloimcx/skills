@@ -154,6 +154,16 @@ class WorkerTaskExecutorTests(unittest.TestCase):
         self.executor = executor_mod.WorkerTaskExecutor(
             self.agent, maintenance_adapter=self.adapter,
             watchdog_log=self.root / 'watchdog.jsonl', clock=lambda: 1000)
+        self.cp_cfg_patch = patch.object(
+            executor_mod.review_round, 'cp_config', return_value=self.agent.cfg)
+        self.cp_cfg_patch.start()
+        self.addCleanup(self.cp_cfg_patch.stop)
+        self.preflight_patch = patch.object(
+            executor_mod.trigger.preflight_mod, 'check_worker_round',
+            return_value={'state': 'READY', 'code': 'PREFLIGHT_READY',
+                          'source': 'local', 'next_step': 'Continue.'})
+        self.preflight_patch.start()
+        self.addCleanup(self.preflight_patch.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -199,6 +209,46 @@ class WorkerTaskExecutorTests(unittest.TestCase):
         self.assertFalse(Path(self.agent.runtime_calls[0][3]).with_suffix(
             '.prompt').exists())
         self.assertEqual(str(self.root / 'worktree'), self.agent.runtime_calls[0][2])
+
+    def test_pr_repair_preflight_blocks_before_claim_then_recovers(self):
+        self.agent.handler_execution_state = 'SUCCEEDED'
+        self.agent.runtime_result = subprocess.CompletedProcess(
+            ['runtime'], 0,
+            stdout='\n'.join((
+                json.dumps({'type': 'tool_use', 'sessionID': 'ses_parent',
+                            'part': {'id': 'call_handler', 'tool': 'task',
+                                     'state': {'status': 'completed',
+                                               'output': {'sessionId': 'ses_child'}}}}),
+                json.dumps({'type': 'text', 'sessionID': 'ses_parent',
+                            'part': {'type': 'text', 'text':
+                                     '{"summary":"handled","handler_session_id":"ses_fake"}'}}))),
+            stderr='')
+        task_in = task('pr.repair', payload={'number': 42, 'reasons': ['merge_conflict'],
+                                            'head_sha': 'abc', 'base_ref': 'main'})
+        prepared = {'execution': 'execution-1', 'token': 7,
+                    'worktree': str(self.root / 'worktree'), 'branch': 'fix/repair-pr-42',
+                    'head_ref': 'feature/example', 'task': 'PR_CONFLICT_RESOLUTION',
+                    'repair_reasons': ['merge_conflict'], 'head_sha': 'abc',
+                    'base_ref': 'main'}
+        blocked = {'state': 'BLOCKED', 'code': 'VERIFY_TOOL_MISSING',
+                   'source': 'verification', 'next_step': 'Restore verifier.'}
+        with patch.object(executor_mod.trigger.preflight_mod,
+                             'check_worker_round', side_effect=[blocked, {
+                                 'state': 'READY', 'code': 'PREFLIGHT_READY'}]) as check, \
+                patch.object(executor_mod.review_round, 'prepare_round',
+                             return_value=prepared) as prepare, \
+                patch.object(executor_mod.trigger, 'build_round_prompt',
+                             return_value='prepared handler prompt'):
+            with self.assertRaisesRegex(executor_mod.WorkerTaskExecutionError,
+                                        'PREFLIGHT_BLOCKED: VERIFY_TOOL_MISSING'):
+                self.executor(task_in)
+            prepare.assert_not_called()
+
+            result = self.executor(task_in)
+            self.assertEqual('execution-1', result['execution_id'])
+
+        self.assertEqual(2, check.call_count)
+        prepare.assert_called_once()
 
     def test_completed_task_tool_with_active_cp_execution_is_not_success(self):
         self.agent.handler_execution_state = 'RUNNING'
