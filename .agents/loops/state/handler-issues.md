@@ -1,9 +1,13 @@
 # handler 处置台账
 
-## 快照表（2026-12-06，全量 Open Issues）
+## 快照表（2026-12-17，全量 Open Issues）
 
 | # | 标题 | 状态 | 理由 |
 |---|------|------|------|
+| 79 | [code-loop][P2] 将验证门禁迁移到仓库基准固定配置 | OPEN | 待处理门禁配置迁移 |
+| 76 | [❓needs-human] outbox d2acaaeb SENDING 未决：PR #73 的 review 评论（Changes requested）未发布，execution bd8aa937 卡 RUNNING，需人工 reconcile | OPEN | 等待人工 reconcile SENDING PR #73 |
+| 75 | [❓needs-human] outbox b865d5ae UNKNOWN 未决：PR #54 的 edit_pr（分支推送+正文更新）未发布，execution 07e89248 卡 RUNNING，需人工 reconcile | OPEN | 等待人工 reconcile UNKNOWN PR #54 |
+| 70 | [❓needs-human] [code-loop][Reviewer] review:285 连续两日报告被 INDEPENDENT_REVIEW_REQUIRED 拒发 — 真实 worker 身份与独立审查门禁死锁 | OPEN | 等待身份与独立审查策略决策 |
 | 63 | [❓needs-human] agentdock PR #306 被基线沙箱 public-egress 卡死 — 本机 HTTPS 到 1.1.1.1 超时（非 PR 缺陷） | OPEN | 等待后续 Handler 轮 |
 | 62 | [❓needs-human] outbox 3cb00a SENDING 未决：review:32 的 Changes requested 评论未发布，需人工 reconcile | OPEN | 等待后续 Handler 轮 |
 | 61 | [❓needs-human] agentdock 采集快照 6.4 天无法完成 → CP sync_error 常驻使 claim 全量 500，项目 loop 零执行 | OPEN | 等待后续 Handler 轮 |
@@ -15,12 +19,11 @@
 | 50 | [code-loop][P2] 区分可执行开发队列与候选想法并展示积压口径 | OPEN | 等待后续 Handler 轮 |
 | 49 | [code-loop][P1] 增加任务依赖预检与阻塞条件恢复后的有界重试 | OPEN | 等待后续 Handler 轮 |
 | 48 | [code-loop][P1] 修复 PR repair worktree 占用后的安全恢复与重复派发 | OPEN | 等待后续 Handler 轮 |
-| 47 | [code-loop][P1] 排查并修复 Handler 原生子任务完成证据识别失败 | OPEN | 等待后续 Handler 轮 |
 | 46 | [code-loop][P1] 避免冲突资源任务同时派发并区分领取竞争与失败 | OPEN | 等待后续 Handler 轮 |
 | 45 | [code-loop][P1] 增加可影子验证的事件驱动任务调度与有界重试 | OPEN | 等待后续 Handler 轮 |
 | 44 | [code-loop][P1] 实现可追溯的成效 Dashboard 和任务链路 | OPEN | 等待后续 Handler 轮 |
 | 43 | [code-loop][P1] 建立按项目可追溯的成效统计与产出归因数据接口 | OPEN | 等待后续 Handler 轮 |
-| 42 | [code-loop][P1] 为执行与调度建立可追溯的生命周期和结果事件 | OPEN | 等待后续 Handler 轮 |
+| 42 | [code-loop][P1] 为执行与调度建立可追溯的生命周期和结果事件 | OPEN | 生命周期事实与覆盖率实现完成，等待交付后合并 |
 | 41 | [❓needs-human] loop_stall 默认阈值 7.5h 与每日自动化节奏不匹配 — handler/discover 每日误报并空耗 Operator 轮次 | OPEN | 等待后续 Handler 轮 |
 | 39 | [❓needs-human] collect_stale 每 75 分钟周期性复现 — 缺少周期采集调度，Operator 只能反复 collect_refresh | OPEN | 等待后续 Handler 轮 |
 | 30 | [❓needs-human] [code-loop][Operator] 报告无法终态化，actions 校验回归导致 Operator 轮永久 RUNNING | OPEN | 等待后续 Handler 轮 |
@@ -46,3 +49,4 @@
 - 2026-11-02 / 处理 repair:38（PR #38）：保留 TLS 校验并将固定站点探测改为非判定性示例，显示 HTTP 状态和传输错误。
 - 2026-12-06 / 处理 repair:53（PR #53，关联 Issue #47）：修正 OpenCode 按调用 ID 保留失败终态，并将 child session ID 限定为 output/metadata 字段；补充回归测试。
 - 2026-12-08 / 处理 repair:69（PR #69）：结构化等待必须先发布关联 Issue 评论，收到发布回执后才挂起任务并释放租约；补充目标与交付顺序回归测试。
+- 2026-12-17 / 处理 Issue #42：增加项目/任务/执行/父子会话可关联的只追加生命周期事实，覆盖排队、调度空轮或领取、执行开始、业务判词、终态及取消原因；提供有缺失说明的等待时长/执行时长覆盖率。新增旧库迁移、事件重放、跨项目同号、子会话归属与缺失时间回归测试。

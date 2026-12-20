@@ -17,6 +17,14 @@ code-loop 的机器本地确定性运行时（服务单元）：Control Plane �
 
 Handler 把最终改动提交到本地，然后执行 `verify → report → publish`。普通 PR 通过 `create_pr` 或 `edit_pr` 报告；只有 `publish` 在重查 GitHub 原始输入、验证证据和租约后，代表本轮推送验证过的提交并写入 PR。有些旧定时任务或项目入口写着先手动推送，必须改为上述顺序，否则控制面会把提前改变的 PR head 判为 `STALE_INPUT`。外部改动的拒绝规则不变。
 
+## 调度与执行生命周期事实
+
+每个项目的 CP SQLite 库在 `lifecycle_events` 中追加调度和执行事实。事件键在项目内唯一；来源重放只保留一行，复用事件键但改变事件内容会失败。每行同时保存项目、工作项、执行、可选父子会话 ID、事实来源、`occurred_at`（事实发生时间）和 `recorded_at`（协调器接收时间）。旧库打开时只创建新表，不根据不完整的旧 execution 镜像猜测历史时间。
+
+事件区分 `schedule.triggered`、`schedule.planned`、`schedule.claimed` / `schedule.no_work` / `schedule.blocked` / `schedule.failed`、`execution.started`、`execution.outcome_reported`、`execution.finished` 和 `execution.cancelled`。`execution.finished` 表示 CP 协议交付终态；其 `business_outcome` 单独保存 Handler/Reviewer 判词，因此 `SUCCEEDED` 不会把 `BLOCKED` 判词误算成交付成功。子会话链接保留在父 CP execution 下，并把原始 agent progress 继续存入原 stream，不增加 CP task/execution 行。
+
+`Store.lifecycle_events_after()` 提供按项目、执行或工作项读取的游标查询；`Store.lifecycle_metrics()` 只在起止事实齐全且时间顺序有效时给出执行时长或排队等待，并分别返回覆盖率和缺失字段。已有 execution 没有可证明的 `execution.started` 时长保持未知。
+
 ## PR 工作项版本
 
 PR 工作项版本保留 head/base SHA、PR/Issue 内容、评审、检查和考题策略。GitHub 嵌套 `head.repo` / `base.repo` 只纳入仓库身份及访问/生命周期字段，不纳入仓库大小等变化计数。原始观察数据不改；升级时只有旧策略与语义输入均等价才沿用现有版本。

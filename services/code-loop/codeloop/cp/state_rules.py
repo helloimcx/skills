@@ -540,6 +540,17 @@ INPUT_VALIDATION_EXEMPT = {
     'INVALID_COMMAND': '指令动作/编号入参校验',
     'PROGRESS_EXECUTION': 'execution 参数为字符串（unknown execution 变体在规则 pg-01）',
     'PROGRESS_SEQ': 'seq 必须为正整数（幂等键的一半）',
+    'SCHEDULE_REQUEST_INVALID': '调度请求重放标识必须是非空字符串',
+    'LIFECYCLE_CURSOR_INVALID': '生命周期事件游标必须是非负整数',
+    'LIFECYCLE_LIMIT_INVALID': '生命周期事件分页数必须在允许范围内',
+    'LIFECYCLE_EVENT_KEY_INVALID': '生命周期事件重放键必须是非空字符串',
+    'LIFECYCLE_EVENT_TYPE_INVALID': '生命周期事件类型必须是非空字符串',
+    'LIFECYCLE_EVENT_SOURCE_INVALID': '生命周期事件来源必须是非空字符串',
+    'LIFECYCLE_EVENT_ID_INVALID': '生命周期事件中的关联 ID 必须是非空字符串',
+    'LIFECYCLE_EVENT_PAYLOAD_INVALID': '生命周期事件载荷必须是对象',
+    'LIFECYCLE_EVENT_TIME_INVALID': '生命周期事件发生时间必须是有限数值',
+    'LIFECYCLE_EVENT_CONFLICT': '重放键不能复用于不同的生命周期事实',
+    'LIFECYCLE_PROJECT_INVALID': '生命周期事件查询必须指定有效项目标识',
     'REMOTE_RECEIPT_REQUIRED': 'reconcile 必须带非空回执对象',
 }
 
