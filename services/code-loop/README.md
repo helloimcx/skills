@@ -44,6 +44,7 @@ review 验证标准放在**各项目仓库**的这个文件里（仅两键；机
 - CP 按 sync 观测到的 base commit 读取——PR 分支改不了自己的考题；**改验证标准 = 对 base 分支的普通 PR**，合并后下一轮生效（在途轮 `STALE_INPUT` 重领新版）。仅 404（文件不存在）回退机器配置两键；坏文件或读取失败 fail-closed（`EXAM_INVALID`/`EXAM_UNAVAILABLE`/`EXAM_REF_INVALID`），sync 失败、claim 拒绝，绝不静默回退。
 - 护栏：PR diff 精确触碰该文件时，reviewer 判词评论（含 BLOCKED 的 PR 评论）由服务端追加固定警示行并记 `exam.touched_by_pr` 事件；files 查询失败则 publish 干净失败重试。
 - 迁移：把机器配置 `~/.code-loop/projects/<key>/control-plane.json` 的两键原样搬进仓库文件、走 PR 合并；合并后 `status.verification_source` 从 `machine` 变 `repo` 即生效。完整语义见 `skills/code-loop/references/control-plane.md`「考题」一节。
+- 本仓库的 `.code-loop/verify.json` 固化了当前登记的三条全量验证命令与空 `required_checks`；后续门禁调整应通过修改该文件的普通 PR 完成。
 
 ## 代码托管平台支持（GitHub / Gitea）
 

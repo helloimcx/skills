@@ -1,0 +1,8 @@
+{
+  "verification": [
+    ["{python}", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+    ["{python}", "code-loop/scripts/test_shims.py"],
+    ["{python}", "-m", "unittest", "discover", "-s", "services/code-loop/tests", "-p", "test_*.py"]
+  ],
+  "required_checks": []
+}
