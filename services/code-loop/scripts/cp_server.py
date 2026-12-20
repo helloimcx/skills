@@ -390,9 +390,11 @@ def repair_tick(coordinator, settings):
     """One repair pass over every project this server holds a config for:
     age out / re-queue ledger rows, then re-offer anything this pass re-queued
     to whatever agent is online now (nothing else would — the machine that
-    lost the command is gone). Dispatch itself stays event-driven; this is the
-    net that catches half-delivered work. Returns the re-queued count."""
+    lost the command is gone). It also rechecks persisted RESOURCE_BUSY waits
+    so releasing a resource eventually wakes the queue after restart or when
+    no other dispatch event arrives. Returns the re-queued count."""
     requeued = 0
+    resource_waiting = False
     for project_key in coordinator.all_keys():
         try:
             service = coordinator.service_for(project_key)
@@ -403,6 +405,7 @@ def repair_tick(coordinator, settings):
             continue
         try:
             requeued += service.sweep_commands().get('requeued', 0)
+            resource_waiting = resource_waiting or service.has_resource_waits()
         except Exception:
             pass
         finally:
@@ -442,7 +445,7 @@ def repair_tick(coordinator, settings):
         pass
     finally:
         registry.close()
-    if requeued:
+    if requeued or resource_waiting:
         try:
             coordinator.dispatcher.dispatch()
         except Exception:

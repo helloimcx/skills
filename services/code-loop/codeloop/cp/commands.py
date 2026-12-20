@@ -60,6 +60,9 @@ class CommandLedgerMixin:
         self.sweep_commands(now=now)
         return self.store.pending_commands(now=now)
 
+    def has_resource_waits(self):
+        return self.store.has_resource_waits()
+
     def command_progress(self, execution, events, done=False, now=None):
         """Land one batch of the agent-reported session stream for a spawned
         round. The execution must be one this project's ledger knows (a

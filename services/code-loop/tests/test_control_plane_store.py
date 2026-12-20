@@ -96,6 +96,26 @@ class StoreTests(unittest.TestCase):
         self.store.last_blocked = None
         self.assertIsNone(self.store.claim('handler', 'carol'))
 
+    def test_claim_blockers_do_not_mark_expired_unresolved_outbox_stealable(self):
+        self.item(key='issue-1', resources=['issue-1', 'path:*'])
+        holder = self.store.claim('handler', 'alice')
+        self.item(key='issue-2', resources=['issue-2', 'path:*'])
+        self.store.db.execute('UPDATE executions SET expires_at=? WHERE id=?',
+                              (time.time() - 1, holder['id']))
+        for state in ('SENDING', 'UNKNOWN'):
+            with self.subTest(state=state):
+                self.store.db.execute('DELETE FROM outbox WHERE execution_id=?', (holder['id'],))
+                self.store.db.execute(
+                    "INSERT INTO outbox VALUES ('op', ?, 'create_issue', '{}', ?, NULL)",
+                    (holder['id'], state))
+                blockers = self.store.claim_blockers('handler', 'issue-2')
+                self.assertEqual(len(blockers), 1)
+                self.assertFalse(blockers[0]['stealable'])
+                self.assertIsNone(self.store.claim('handler', 'bob', item_id='issue-2'))
+        self.store.db.execute("UPDATE outbox SET state='SENT' WHERE execution_id=?", (holder['id'],))
+        self.assertIsNone(self.store.claim_blockers('handler', 'issue-2'))
+        self.assertIsNotNone(self.store.claim('handler', 'bob', item_id='issue-2'))
+
     def test_capacity_full_claim_reports_live_holders(self):
         """A claim lost to full parallel slots names the holders (who, until
         when) instead of a bare None — the ai_vector review loop of 2026-09-30
