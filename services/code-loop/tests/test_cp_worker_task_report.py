@@ -125,6 +125,53 @@ class WorkerTaskReportTests(unittest.TestCase):
         self.assertEqual([('exec-1', 9)], service.calls)
         self.assertTrue(service.store.closed)
 
+    def test_failed_pr_report_replay_requires_the_same_fence(self):
+        repair, _ = self.registry.worker_tasks.enqueue(
+            'pr.repair', target_machine_id=self.machine['id'], project='org__repo',
+            payload={'number': 42}, source_event_id='pr:replay:42', now=1000)
+        self.registry.worker_tasks.mark_dispatched(
+            repair['id'], self.machine['id'], now=1001)
+        coordinator = type('Coordinator', (), {
+            'service_for': lambda self, project: type('ProjectService', (), {
+                'store': type('Store', (), {
+                    'guard': lambda self, execution, token: {'item_id': 'item-42'},
+                    'db': type('DB', (), {
+                        'execute': lambda self, sql, args: type('Cursor', (), {
+                            'fetchone': lambda self: {'key': 'repair:42'}})(),
+                        'close': lambda self: None})()})()})()})()
+        body = {'task': repair['id'], 'state': 'FAILED',
+                'execution_id': 'exec-42', 'token': 17,
+                'fail_reason': 'OPERATOR_RESOLVED_AFTER_PROCESS_TREE_CHECK: ps checked'}
+
+        failed = server._invoke_worker_task_report(
+            self.registry, body, self.machine, now=1002, coordinator=coordinator)
+        replay = server._invoke_worker_task_report(
+            self.registry, body, self.machine, now=1003, coordinator=coordinator)
+
+        self.assertEqual('FAILED', replay['state'])
+        self.assertEqual(17, replay['claim_token'])
+        self.assertNotIn('task_event_id', replay)
+        events = server._invoke_worker_task_events(
+            self.registry, {'after': '0'}, self.machine)['events']
+        self.assertEqual(1, len(events))
+        self.assertEqual('worker.task.failed', events[0]['kind'])
+        self.assertIsNotNone(failed.get('task_event_id'))
+
+        for changes in ({'token': 18}, {'execution_id': 'exec-other'},
+                        {'fail_reason': 'different evidence'}):
+            with self.subTest(changes=changes):
+                with self.assertRaises(ProtocolError) as caught:
+                    server._invoke_worker_task_report(
+                        self.registry, dict(body, **changes), self.machine,
+                        now=1004, coordinator=coordinator)
+                self.assertEqual('TASK_NOT_OWNED', caught.exception.code)
+
+        with self.assertRaises(ProtocolError) as caught:
+            server._invoke_worker_task_report(
+                self.registry, body, {'id': 'machine-2', 'name': 'worker-2'},
+                now=1005, coordinator=coordinator)
+        self.assertEqual('TASK_NOT_OWNED', caught.exception.code)
+
     def test_fence_token_cannot_be_reported_without_execution_id(self):
         with self.assertRaises(ProtocolError) as caught:
             server._invoke_worker_task_report(

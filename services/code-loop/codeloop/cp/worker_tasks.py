@@ -39,6 +39,7 @@ class WorkerTaskLedger:
             attempts INTEGER NOT NULL DEFAULT 0,
             session_id TEXT,
             execution_id TEXT,
+            claim_token INTEGER,
             result_json TEXT,
             fail_reason TEXT
         );
@@ -62,6 +63,9 @@ class WorkerTaskLedger:
     def __init__(self, db):
         self.db = db
         self.db.executescript(self.SCHEMA)
+        columns = {row[1] for row in self.db.execute('PRAGMA table_info(worker_tasks)')}
+        if 'claim_token' not in columns:
+            self.db.execute('ALTER TABLE worker_tasks ADD COLUMN claim_token INTEGER')
 
     @staticmethod
     def _decode(row):
@@ -236,7 +240,8 @@ class WorkerTaskLedger:
         return self.get(task_id)
 
     def report(self, task_id, machine_id, state, *, session_id=None,
-               execution_id=None, result=None, fail_reason=None, now=None):
+               execution_id=None, claim_token=None, result=None,
+               fail_reason=None, now=None):
         """Record one authenticated worker state/result transition.
 
         A terminal result is immutable. This makes duplicate delivery and late
@@ -247,20 +252,33 @@ class WorkerTaskLedger:
             raise ValueError('TASK_STATE_INVALID')
         if result is not None and not isinstance(result, dict):
             raise ValueError('TASK_RESULT_INVALID')
+        if claim_token is not None and (
+                isinstance(claim_token, bool) or not isinstance(claim_token, int)):
+            raise ValueError('TASK_CLAIM_TOKEN_INVALID')
         now = time.time() if now is None else now
         result_json = (json.dumps(result, ensure_ascii=False, sort_keys=True)
                        if result is not None else None)
         self.db.execute('BEGIN IMMEDIATE')
         try:
             previous = self.db.execute(
-                'SELECT state FROM worker_tasks WHERE id=? AND claimed_by=?',
+                'SELECT * FROM worker_tasks WHERE id=? AND claimed_by=?',
                 (task_id, machine_id)).fetchone()
+            if (previous is not None and state == 'FAILED'
+                    and previous['state'] == 'FAILED'
+                    and previous['task_type'] == 'pr.repair'
+                    and claim_token is not None
+                    and previous['execution_id'] == execution_id
+                    and previous['claim_token'] == claim_token
+                    and previous['fail_reason'] == fail_reason):
+                self.db.rollback()
+                return self._decode(previous)
             cur = self.db.execute(
                 'UPDATE worker_tasks SET state=?,updated_at=?,session_id=coalesce(?,session_id),'
-                'execution_id=coalesce(?,execution_id),result_json=coalesce(?,result_json),'
+                'execution_id=coalesce(?,execution_id),claim_token=coalesce(?,claim_token),'
+                'result_json=coalesce(?,result_json),'
                 'fail_reason=? '
                 'WHERE id=? AND claimed_by=? AND state IN (\'CLAIMED\',\'RUNNING\')',
-                (state, now, session_id, execution_id, result_json,
+                (state, now, session_id, execution_id, claim_token, result_json,
                  fail_reason if state == 'FAILED' else None, task_id, machine_id))
             if cur.rowcount != 1:
                 self.db.rollback()

@@ -873,6 +873,7 @@ class Handler(BaseHTTPRequestHandler):
                     registry, body, machine, coordinator=self.coordinator)
                 if (result.get('task_type') == 'pr.repair'
                         and result.get('state') == 'FAILED'
+                        and result.get('task_event_id') is not None
                         and body.get('execution_id') and body.get('token') is not None):
                     _release_worker_task_claim(
                         self.coordinator, result, body['execution_id'], body['token'])
@@ -1118,8 +1119,21 @@ def _invoke_worker_task_report(registry, body, machine, now=None, coordinator=No
                             'token requires execution_id')
     if body.get('result') is not None and not isinstance(body['result'], dict):
         raise ProtocolError(400, 'INVALID_REQUEST', 'result must be an object')
+    requested_state = body['state'].upper()
     if body['state'].upper() in ('RUNNING', 'FAILED') and body.get('execution_id'):
         task_before = registry.worker_tasks.get(body['task'])
+        if (requested_state == 'FAILED' and task_before is not None
+                and task_before.get('task_type') == 'pr.repair'
+                and task_before.get('claimed_by') == machine['id']
+                and task_before.get('state') == 'FAILED'
+                and body.get('token') is not None
+                and task_before.get('execution_id') == body.get('execution_id')
+                and task_before.get('claim_token') == body.get('token')
+                and task_before.get('fail_reason') == body.get('fail_reason')):
+            # A report can commit on the coordinator while its HTTP response is
+            # lost. Only the same machine, execution, fencing token, and failure
+            # reason may replay that terminal report to finish local journaling.
+            return task_before
         if (task_before is None or task_before.get('claimed_by') != machine['id']
                 or task_before.get('state') not in ('CLAIMED', 'RUNNING')):
             raise ProtocolError(409, 'TASK_NOT_OWNED',
@@ -1142,7 +1156,7 @@ def _invoke_worker_task_report(registry, body, machine, now=None, coordinator=No
         task = registry.worker_tasks.report(
             body['task'], machine['id'], body['state'],
             session_id=body.get('session_id'),
-            execution_id=body.get('execution_id'),
+            execution_id=body.get('execution_id'), claim_token=body.get('token'),
             result=body.get('result'), fail_reason=body.get('fail_reason'),
             now=now)
     except ValueError as exc:

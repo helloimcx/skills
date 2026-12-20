@@ -1,5 +1,6 @@
 """Machine-scoped Operator task ledger: durable, scoped and replay-safe."""
 import sys
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -76,6 +77,30 @@ class WorkerTaskLedgerTests(unittest.TestCase):
             self.tasks.enqueue('arbitrary.shell', payload={'command': 'echo hi'})
         with self.assertRaisesRegex(ValueError, 'TASK_PAYLOAD_INVALID'):
             self.tasks.enqueue('worker.project_diagnose', payload=['not', 'an', 'object'])
+
+    def test_existing_registry_database_adds_claim_token_column(self):
+        path = Path(self.tmp.name) / 'legacy-registry.sqlite'
+        db = sqlite3.connect(str(path))
+        db.executescript('''
+            CREATE TABLE worker_tasks (
+                id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL DEFAULT 1,
+                task_type TEXT NOT NULL, target_machine_id TEXT, project TEXT,
+                payload_json TEXT NOT NULL, allowed_actions_json TEXT NOT NULL DEFAULT '[]',
+                source_event_id TEXT UNIQUE, dedupe_key TEXT, state TEXT NOT NULL,
+                created_at REAL NOT NULL, updated_at REAL NOT NULL, expires_at REAL NOT NULL,
+                claimed_by TEXT, claimed_at REAL, attempts INTEGER NOT NULL DEFAULT 0,
+                session_id TEXT, execution_id TEXT, result_json TEXT, fail_reason TEXT
+            );
+        ''')
+        db.close()
+
+        migrated = Registry(str(path))
+        try:
+            columns = {row[1] for row in migrated.db.execute(
+                'PRAGMA table_info(worker_tasks)')}
+            self.assertIn('claim_token', columns)
+        finally:
+            migrated.close()
 
     def test_state_transitions_emit_machine_scoped_replayable_events(self):
         task, _ = self.tasks.enqueue(
