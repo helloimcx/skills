@@ -58,6 +58,34 @@ class WorkerTaskRunStoreTests(unittest.TestCase):
         self.assertEqual((1234, '/tmp/task.log'),
                          (running['runtime_pid'], running['log_path']))
 
+    def test_quarantined_run_remains_active_and_cannot_be_overwritten(self):
+        self.store.begin('command-5', 'pr.repair', 'org__repo', now=10)
+        self.store.update('command-5', 'RUNNING', execution_id='exec-5',
+                          claim_token=5, runtime_pid=1234,
+                          worktree='/tmp/worktree', now=11)
+
+        quarantined = self.store.quarantine(
+            'command-5', 'runtime exited; descendants are unproven', now=12)
+
+        self.assertEqual('QUARANTINED', quarantined['state'])
+        self.assertEqual([quarantined], self.store.active_runs())
+        self.assertIsNone(self.store.update('command-5', 'FAILED', now=13))
+
+    def test_quarantine_requires_explicit_operator_evidence_to_resolve(self):
+        self.store.begin('command-6', 'pr.repair', 'org__repo', now=10)
+        self.store.update('command-6', 'RUNNING', execution_id='exec-6',
+                          claim_token=6, now=11)
+        self.store.quarantine('command-6', 'descendant state unknown', now=12)
+
+        with self.assertRaisesRegex(ValueError, 'EVIDENCE_REQUIRED'):
+            self.store.resolve_quarantine('command-6', '  ', now=13)
+        resolved = self.store.resolve_quarantine(
+            'command-6', 'host process inventory checked; no writers remain', now=14)
+
+        self.assertEqual('FAILED', resolved['state'])
+        self.assertIn('OPERATOR_RESOLVED_AFTER_PROCESS_TREE_CHECK',
+                      resolved['fail_reason'])
+
 
 if __name__ == '__main__':
     unittest.main()

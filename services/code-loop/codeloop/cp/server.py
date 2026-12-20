@@ -869,9 +869,11 @@ class Handler(BaseHTTPRequestHandler):
             body = self._body()
             registry = self.coordinator.registry()
             try:
-                result = _invoke_worker_task_report(registry, body, machine)
+                result = _invoke_worker_task_report(
+                    registry, body, machine, coordinator=self.coordinator)
                 if (result.get('task_type') == 'pr.repair'
                         and result.get('state') == 'FAILED'
+                        and result.get('task_event_id') is not None
                         and body.get('execution_id') and body.get('token') is not None):
                     _release_worker_task_claim(
                         self.coordinator, result, body['execution_id'], body['token'])
@@ -1099,7 +1101,7 @@ def _invoke_command_ack(service, body, machine):
     return acked
 
 
-def _invoke_worker_task_report(registry, body, machine, now=None):
+def _invoke_worker_task_report(registry, body, machine, now=None, coordinator=None):
     if not isinstance(body, dict) or 'task' not in body or 'state' not in body:
         raise ProtocolError(400, 'INVALID_REQUEST', 'missing fields: task,state')
     if not isinstance(body['task'], str) or not body['task']:
@@ -1117,11 +1119,44 @@ def _invoke_worker_task_report(registry, body, machine, now=None):
                             'token requires execution_id')
     if body.get('result') is not None and not isinstance(body['result'], dict):
         raise ProtocolError(400, 'INVALID_REQUEST', 'result must be an object')
+    requested_state = body['state'].upper()
+    if body['state'].upper() in ('RUNNING', 'FAILED') and body.get('execution_id'):
+        task_before = registry.worker_tasks.get(body['task'])
+        if (requested_state == 'FAILED' and task_before is not None
+                and task_before.get('task_type') == 'pr.repair'
+                and task_before.get('claimed_by') == machine['id']
+                and task_before.get('state') == 'FAILED'
+                and body.get('token') is not None
+                and task_before.get('execution_id') == body.get('execution_id')
+                and task_before.get('claim_token') == body.get('token')
+                and task_before.get('fail_reason') == body.get('fail_reason')):
+            # A report can commit on the coordinator while its HTTP response is
+            # lost. Only the same machine, execution, fencing token, and failure
+            # reason may replay that terminal report to finish local journaling.
+            return task_before
+        if (task_before is None or task_before.get('claimed_by') != machine['id']
+                or task_before.get('state') not in ('CLAIMED', 'RUNNING')):
+            raise ProtocolError(409, 'TASK_NOT_OWNED',
+                                'task is not claimed by this machine or is terminal')
+        if task_before.get('task_type') == 'pr.repair':
+            if body.get('token') is None:
+                raise ProtocolError(400, 'INVALID_REQUEST',
+                                    'PR repair claim report requires a fencing token')
+            if (task_before.get('execution_id')
+                    and task_before['execution_id'] != body['execution_id']):
+                raise ProtocolError(409, 'CLAIM_MISMATCH',
+                                    'worker task is already bound to another execution')
+            if coordinator is None:
+                raise ProtocolError(503, 'CLAIM_CHECK_UNAVAILABLE',
+                                    'control plane coordinator is unavailable')
+            _check_worker_task_claim(
+                coordinator, task_before, body['execution_id'], body['token'],
+                renew=body['state'].upper() == 'RUNNING')
     try:
         task = registry.worker_tasks.report(
             body['task'], machine['id'], body['state'],
             session_id=body.get('session_id'),
-            execution_id=body.get('execution_id'),
+            execution_id=body.get('execution_id'), claim_token=body.get('token'),
             result=body.get('result'), fail_reason=body.get('fail_reason'),
             now=now)
     except ValueError as exc:
@@ -1130,6 +1165,29 @@ def _invoke_worker_task_report(registry, body, machine, now=None):
         raise ProtocolError(409, 'TASK_NOT_OWNED',
                             'task is not claimed by this machine or is terminal')
     return task
+
+
+def _check_worker_task_claim(coordinator, task, execution, token, renew=False):
+    """Check the PR repair task's own active, fenced Handler claim."""
+    service = coordinator.service_for(task['project'])
+    try:
+        row = service.store.guard(execution, token)
+        item = service.store.db.execute(
+            'SELECT key FROM work_items WHERE id=?', (row['item_id'],)).fetchone()
+        expected_key = 'repair:%s' % task['payload'].get('number')
+        if item is None or item['key'] != expected_key:
+            raise ValueError('worker task does not own this Handler claim')
+        if renew:
+            service.store.renew(execution, token, service.cfg['lease_seconds'])
+    except Exception as exc:
+        raise ProtocolError(409, 'CLAIM_NOT_ACTIVE',
+                            'Handler claim could not be validated/renewed: %s'
+                            % type(exc).__name__) from None
+    finally:
+        try:
+            service.store.db.close()
+        except Exception:
+            pass
 
 
 def _invoke_worker_task_list(registry, params, machine):
