@@ -470,6 +470,12 @@ function runShellHtml(d){
   const ex = d.execution || {};
   const num = d.item?.number;
   const isAgent = runIsAgent(d);
+  const isOperator = RUN_EXEC.startsWith('operator:');
+  let runResult = ex.result || {};
+  if (typeof runResult === 'string') {
+    try { runResult = JSON.parse(runResult); } catch (_e) { runResult = {}; }
+  }
+  const modelMetrics = runResult.model_metrics || null;
   return `
     <div class="s small" style="margin-bottom:.5rem">
       <a href="#" onclick="showView(${isAgent ? "'history'" : "'kanban'"});return false">← 返回${isAgent ? '执行历史' : '看板'}</a>
@@ -507,7 +513,10 @@ function runShellHtml(d){
           <ul class="run-tl" id="run-tl"></ul></div>
         <div class="card">
           <h2 style="font-size:13px;margin:0 0 8px;color:#5c6b78;font-weight:600">${isAgent ? '档案凭证' : '证据（evidence）'}</h2>
-          <div id="run-ev"></div></div></div></div>`;
+          <div id="run-ev"></div></div>
+        ${isOperator && modelMetrics ? `<div class="card" style="margin-top:14px">
+          <h2 style="font-size:13px;margin:0 0 8px;color:#5c6b78;font-weight:600">模型调用</h2>
+          ${opModelMetricsHtml(modelMetrics)}</div>` : ''}</div></div>`;
 }
 function runPaintSide(d){
   const tl = $('#run-tl');
@@ -773,6 +782,23 @@ function opOcChip(key){
   if (!key) return '<span class="chip mut">待执行</span>';
   return `<span class="chip ${OP_OC_CLS[key] || 'mut'}" title="${esc(key)}">${esc(OP_OC_LABEL[key] || key)}</span>`;
 }
+function opModelMetricsHtml(mm){
+  if (!mm) return '';
+  const attempts = mm.attempts || [];
+  const route = `${mm.actual_agent || '—'}${mm.actual_model
+    ? ' · ' + mm.actual_model : ''}`;
+  const rows = attempts.map(a => `<div class="small mut" style="margin-top:.2rem">
+    #${esc(a.attempt)} ${esc(a.agent || '—')}${a.model ? ' · ' + esc(a.model) : ''}
+    · ${a.duration_seconds == null ? '进行中' : esc(histDur(Math.round(a.duration_seconds)))}
+    ${a.failure_class ? ' · ' + esc(a.failure_class) : ''}
+    ${a.retry_reason ? ' · 回退原因 ' + esc(a.retry_reason) : ''}</div>`).join('');
+  return `<div class="small" title="实际使用的 agent/model">实际：${esc(route)}
+    · 重试 ${esc(mm.retry_count ?? 0)} · ${mm.total_duration_seconds == null
+      ? '耗时未知' : esc(histDur(Math.round(mm.total_duration_seconds)))}
+    · Token/费用 ${esc(mm.usage_status === 'unknown' ? '未知' : '未提供')}</div>
+    ${rows ? `<details class="small" style="margin-top:.2rem">
+      <summary>尝试记录（${attempts.length}）</summary>${rows}</details>` : ''}`;
+}
 function renderOperator(){
   const src = $('#op-src').value, q = ($('#op-q').value || '').trim();
   let n = 0;
@@ -805,6 +831,16 @@ function renderOperator(){
             <div class="small" style="max-width:460px;margin-top:.3rem">${esc(diag)}</div></details>`
         : `<div class="small" style="max-width:460px">${esc(diag)}</div>`)
       : '';
+    const mm = r.model_metrics || null;
+    const roundHistory = (r.rounds || []).filter(x => x.model_metrics);
+    const roundDetails = roundHistory.length > 1 ? `<details class="small" style="margin-top:.25rem">
+      <summary>本信号 ${roundHistory.length} 轮记录</summary>${roundHistory.map(x => {
+        const m = x.model_metrics, actual = `${m.actual_agent || x.agent || '—'}${m.actual_model
+          ? ' · ' + m.actual_model : ''}`;
+        return `<div class="small mut" style="margin-top:.3rem">${x.started_at
+          ? esc(fmtShort(x.started_at)) + ' · ' : ''}${esc(x.state)} · ${esc(actual)} · 重试 ${esc(m.retry_count ?? 0)}
+          ${m.failure_class ? ' · ' + esc(m.failure_class) : ''}</div>${opModelMetricsHtml(m)}`;
+      }).join('')}</details>` : '';
     return `<tr role="button" tabindex="0" data-hist-hash="${esc(hash)}"
         title="点击进入运行详情（operator 轮 · 会话流=轮日志）">
       <td class="mono small">${r.started_at ? fmtShort(r.started_at) : '—'}<br>
@@ -820,15 +856,17 @@ function renderOperator(){
       <td>${acts || '<span class="small mut">—</span>'}
         ${ev ? '<div>' + ev + '</div>' : ''}</td>
       <td>${opOcChip(opOcKey(r))}</td>
-      <td class="small">${esc(r.agent || '—')}${r.model
-        ? '<br><span class="mut mono">' + esc(r.model) + '</span>' : ''}</td></tr>`;
+      <td class="small">${mm ? opModelMetricsHtml(mm)
+        : `${esc(r.agent || '—')}${r.model
+          ? '<br><span class="mut mono">' + esc(r.model) + '</span>' : ''}`}
+        ${roundDetails}</td></tr>`;
   }).join('');
   $('#op-table').innerHTML = rows
     ? `<div class="card" style="padding:0;overflow:hidden"><div class="table-responsive">
       <table class="table mb-0"><thead><tr><th style="width:108px">时间</th>
       <th style="width:78px">来源</th><th>信号与诊断</th>
       <th style="width:250px">动作与证据</th><th style="width:118px">结局</th>
-      <th style="width:88px">agent</th></tr></thead>
+      <th style="width:230px">实际模型与调用记录</th></tr></thead>
       <tbody>${rows}</tbody></table></div></div>`
     : '<div class="empty">没有匹配的干预记录——放宽筛选再试。</div>';
   $('#op-cnt').textContent = '共 ' + n + ' 条';

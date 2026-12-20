@@ -83,7 +83,7 @@ def item_for_number(store, number):
     return dict(row) if row is not None else None
 
 
-def recycle_after_fail(store, execution, token, reason):
+def recycle_after_fail(store, execution, token, reason, model_metrics=None):
     """Cascade a FAILED operator verdict from its execution to the parent item
     (issue #302 defect 1).
 
@@ -95,11 +95,14 @@ def recycle_after_fail(store, execution, token, reason):
     leases and lock file, so a re-fired signal (new version) can reclaim the
     key. BLOCKER-1 discipline is preserved: the execution UPDATE is a no-op on
     a state already terminal, and only a live round may be failed here."""
+    result = {'outcome': None, 'error': reason}
+    if model_metrics is not None:
+        result['model_metrics'] = model_metrics
     with store.transaction():
         updated = store.db.execute(
             "UPDATE executions SET state='FAILED', result=? "
             "WHERE id=? AND token=? AND state IN ('RUNNING','VERIFYING')",
-            (json.dumps({'outcome': None, 'error': reason}), execution, token)).rowcount
+            (json.dumps(result, ensure_ascii=False), execution, token)).rowcount
         if not updated:
             return None
         row = store.db.execute('SELECT item_id FROM executions WHERE id=?',
