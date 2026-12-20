@@ -4,6 +4,7 @@ HTTP over loopback — the repair flavor of AgentEndToEndTests (harness reused;
 the spawned session stays the only fake). Pins the three shapes an operator
 click can produce: free original branch, occupied original branch (temp
 repair branch), and an unclaimable target."""
+import hashlib
 import time
 from pathlib import Path
 
@@ -52,7 +53,8 @@ class RepairEndToEndTests(AgentEndToEndTests):
             self.assertEqual('SPAWNED',
                              service.latest_command('repair_round', 88)['state'])
             execution = service.store.db.execute('SELECT * FROM executions').fetchone()
-            worktree = str(self.worktrees / 'repair-pr-88')
+            suffix = hashlib.sha256(execution['id'].encode()).hexdigest()[:12]
+            worktree = str(self.worktrees / ('repair-pr-88-' + suffix))
             self.assertEqual('RUNNING', execution['state'])
             # original PR branch: free and exactly at the platform head
             self.assertEqual('feature/mocx/pr88', execution['branch'])
@@ -84,7 +86,8 @@ class RepairEndToEndTests(AgentEndToEndTests):
             try:
                 execution = service.store.db.execute(
                     'SELECT * FROM executions').fetchone()
-                self.assertEqual('feature/repair-pr-88', execution['branch'])
+                suffix = hashlib.sha256(execution['id'].encode()).hexdigest()[:12]
+                self.assertEqual('feature/repair-pr-88-' + suffix, execution['branch'])
                 self.assertEqual(self.head_sha, self.git(
                     execution['worktree'], 'rev-parse', 'HEAD'))
                 self.assertIn('非 force 推回原 PR 分支 feature/mocx/pr88',

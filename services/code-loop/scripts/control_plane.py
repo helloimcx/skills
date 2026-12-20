@@ -70,6 +70,11 @@ def parser():
                                     "carrier (the server prefixes the enrolled machine name)")
     q.add_argument("--item", help="full item id or key (e.g. issue:334); a wrong "
                                   "selector is a loud ITEM_UNKNOWN, never an empty queue")
+    q = sub.add_parser("worktree-owners")
+    q.add_argument("--worktree", required=True, help="Exact bound path on the worker")
+    q = sub.add_parser("worktree-inspect")
+    q.add_argument("--worktree", required=True)
+    q.add_argument("--worker", required=True, help="Expected full worker identity")
     q = sub.add_parser("bind")
     q.add_argument("--execution", required=True)
     q.add_argument("--token", required=True, type=int)
@@ -190,6 +195,13 @@ def _service_command(service, args):
         if not raw.get("blocked_by"):
             return None
         return {"execution": None, "blocked_by": raw.get("blocked_by")}
+    if args.command == "worktree-owners":
+        return service.worktree_owners(args.worktree)
+    if args.command == "worktree-inspect":
+        from codeloop.cp.worktrees import inspect_worktree
+        from codeloop.cp.runtime import git
+        return inspect_worktree(service.cfg["repo_root"], args.worktree,
+                                service.worktree_owners(args.worktree), args.worker, git)
     if args.command == "bind":
         return service.bind(args.execution, args.token, args.worktree, args.branch)
     if args.command == "verify":
