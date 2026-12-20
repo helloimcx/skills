@@ -62,9 +62,11 @@ Skill 的 `scripts/` 目录提供路径稳定的委托 CLI 入口（自动路由
 | `scripts/cp_server.py` | 合并服务网关（8722 协调 + 8712 UI） | `python scripts/cp_server.py serve`<br>`python scripts/cp_server.py init` |
 | `scripts/dashboard.py` | 面板采集与项目登记 | `python scripts/dashboard.py collect`<br>`python scripts/dashboard.py register --project org__repo` |
 | `scripts/worker_agent.py` | 常驻执行机 Agent（指令通道） | `python scripts/worker_agent.py` |
-| `scripts/trigger.py` | 事件门铃触发层 | `python scripts/trigger.py --config <triggers.json> run` |
+| `scripts/trigger.py` | 定时门铃与 CP 事件准入层 | `python scripts/trigger.py --config <triggers.json> run`<br>`python scripts/trigger.py --config <triggers.json> admit` |
 | `scripts/operator.py` | L1 自治运维轮次 CLI | `python scripts/operator.py status`<br>`python scripts/operator.py act --verb collect_refresh` |
 | `scripts/check_ledger.py` | Handler 台账反坍缩校验器 | `python scripts/check_ledger.py` |
+
+Handler/Reviewer 可在项目机器配置目录的 `triggers.json` 中增加 `admission` 策略：`mode` 支持 `off`、`shadow`、`enforce`。先用 `shadow` 运行 `admit`，只记录 CP `item.created` / `item.revived` 的任务版本、准入/拒绝理由和容量；不会 claim、启动 Agent 或写平台。确认日志后可切到 `enforce`；每轮按任务优先级调度并限制并发，只有 CP 明确记录的执行中断才按结束事件时间进行有界指数退避。子进程启动后未观察到 CP claim 时记录为 `claim_unconfirmed` 并抑制同版本自动重派，避免把资源等待误记成执行失败；现有定时 `run` 路径继续作为恢复兜底。首轮只建立事件游标，不重放已有队列。`enforce` 仍由 CP claim、资源租约与 fencing 做最终仲裁；`admit --once` 可用于单次检查，`mode: off` 可立即回滚。
 
 ---
 
